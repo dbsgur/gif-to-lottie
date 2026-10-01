@@ -3,15 +3,16 @@ from setuptools import setup
 APP = ['gui_converter.py']
 DATA_FILES = []
 OPTIONS = {
-    'packages': ['lottie', 'glaxnimate', 'PIL'],
+    'packages': ['lottie', 'PIL'],
+    'includes': ['gif2lottie'],
     # 'iconfile': 'icon.icns',
     'plist': {
         'CFBundleName': 'GIF to Lottie',
         'CFBundleDisplayName': 'GIF to Lottie',
         'CFBundleGetInfoString': "GIF를 Lottie로 변환합니다.",
         'CFBundleIdentifier': "com.yourdomain.gif-to-lottie",
-        'CFBundleVersion': "0.3.0", # 버전 업데이트
-        'CFBundleShortVersionString': "0.3.0",
+        'CFBundleVersion': "0.4.0",
+        'CFBundleShortVersionString': "0.4.0",
         'NSHumanReadableCopyright': 'Copyright © 2024, Your Name. All rights reserved.'
     }
 }

@@ -1,0 +1,331 @@
+"""GIF → Lottie(JSON) 변환 핵심 로직.
+
+CLI(convert.py)와 GUI(gui_converter.py)가 모두 이 모듈을 사용한다.
+
+변환 방식
+---------
+GIF의 각 프레임을 Pillow로 합성(디스포절 처리 포함)한 뒤 PNG/WebP로 인코딩해
+Lottie 이미지 에셋으로 **임베드**한다. 각 프레임은 해당 시간 구간에만 보이는
+이미지 레이어가 된다. 결과 JSON 하나만으로 재생되며 외부 파일을 참조하지 않는다.
+
+- width  : 가로 크기(px). 세로는 비율 유지. 원본보다 크게 지정하면 확대한다.
+- colors : 프레임당 색상 수(2~256). 지정 시 팔레트 PNG로 저장되어 용량이 줄어든다.
+- fps    : 출력 프레임레이트. 원본보다 낮으면 프레임을 건너뛰어 용량이 줄어든다.
+           재생 시간(속도)은 원본과 동일하게 유지된다.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import math
+import os
+import tempfile
+from dataclasses import dataclass
+from typing import Callable, Optional
+
+from PIL import Image, ImageChops, ImageSequence
+
+from lottie import objects
+from lottie.exporters.core import export_lottie
+
+# 브라우저와 동일하게, 10ms 이하(또는 0) 딜레이는 100ms로 취급한다.
+DEFAULT_FRAME_MS = 100
+MIN_FRAME_MS = 20
+MAX_AUTO_FPS = 60
+EMBED_FORMATS = ("png", "webp")
+
+
+class ConversionError(Exception):
+    """사용자에게 그대로 보여줄 수 있는 변환 오류."""
+
+
+@dataclass
+class ConversionResult:
+    output_path: str
+    width: int
+    height: int
+    fps: int
+    source_frames: int
+    output_frames: int  # 레이어(=고유 시간 구간) 수
+    unique_images: int  # 임베드된 이미지 수(중복 프레임 제거 후)
+    duration_ms: int
+    input_size: int
+    output_size: int
+
+    def summary(self) -> str:
+        lines = [
+            f"크기: {self.width}x{self.height}, {self.fps}fps, "
+            f"길이 {self.duration_ms / 1000:.2f}초",
+            f"프레임: 원본 {self.source_frames}개 → 출력 {self.output_frames}개 "
+            f"(임베드 이미지 {self.unique_images}개)",
+            f"원본 GIF: {self.input_size:,} bytes",
+            f"Lottie JSON: {self.output_size:,} bytes",
+        ]
+        if self.output_size < self.input_size:
+            lines.append(f"용량 감소: {(1 - self.output_size / self.input_size) * 100:.1f}%")
+        else:
+            lines.append(f"용량 증가: {(self.output_size / self.input_size - 1) * 100:.1f}%")
+        return "\n".join(lines)
+
+
+def default_output_path(input_path: str) -> str:
+    return os.path.splitext(input_path)[0] + ".json"
+
+
+def _validate_options(width, colors, fps, embed_format):
+    if width is not None and (not isinstance(width, int) or width < 1 or width > 4096):
+        raise ConversionError("가로 크기는 1~4096 사이의 정수여야 합니다.")
+    if colors is not None and (not isinstance(colors, int) or not 2 <= colors <= 256):
+        raise ConversionError("색상 수는 2~256 사이의 정수여야 합니다.")
+    if fps is not None and (not isinstance(fps, int) or not 1 <= fps <= 60):
+        raise ConversionError("FPS는 1~60 사이의 정수여야 합니다.")
+    if embed_format not in EMBED_FORMATS:
+        raise ConversionError(f"이미지 형식은 {', '.join(EMBED_FORMATS)} 중 하나여야 합니다.")
+
+
+def _frame_ms(frame: Image.Image) -> int:
+    ms = frame.info.get("duration") or 0
+    return int(ms) if ms > 10 else DEFAULT_FRAME_MS
+
+
+def _open_gif(input_path: str) -> Image.Image:
+    if not os.path.isfile(input_path):
+        raise ConversionError(f"입력 파일을 찾을 수 없습니다: {input_path}")
+    try:
+        im = Image.open(input_path)
+    except Exception as e:  # PIL.UnidentifiedImageError 등
+        raise ConversionError(f"이미지를 열 수 없습니다: {e}")
+    if im.format != "GIF":
+        im.close()
+        raise ConversionError(f"GIF 파일이 아닙니다 (감지된 형식: {im.format}).")
+    return im
+
+
+def _read_durations(im: Image.Image):
+    """프레임별 딜레이(ms) 목록. 끝부분이 손상된 GIF는 읽을 수 있는 프레임까지만 쓴다."""
+    durations = []
+    try:
+        for frame in ImageSequence.Iterator(im):
+            frame.load()
+            durations.append(_frame_ms(frame))
+    except Exception as e:
+        if not durations:
+            raise ConversionError(f"GIF를 읽는 중 오류가 발생했습니다: {e}")
+    if not durations:
+        raise ConversionError("GIF에 프레임이 없습니다.")
+    return durations
+
+
+def _iter_frames(im: Image.Image, count: int):
+    """(인덱스, 합성된 RGBA 프레임)을 순서대로 하나씩 만든다(메모리에 한 프레임만 유지)."""
+    for i in range(count):
+        im.seek(i)
+        yield i, im.convert("RGBA")
+
+
+def _auto_fps(durations) -> int:
+    shortest = max(min(durations), MIN_FRAME_MS)
+    return max(1, min(MAX_AUTO_FPS, math.ceil(1000 / shortest)))
+
+
+def _build_segments(durations, fps):
+    """GIF 타임라인을 fps 그리드로 샘플링해 (원본 프레임 인덱스, 시작, 끝) 구간을 만든다.
+
+    각 출력 프레임 k에는 그 프레임 구간의 중앙 시각((k+0.5)/fps)에 보이는 GIF 프레임을
+    배정한다(= 그 구간을 가장 많이 차지하는 프레임). 같은 GIF 프레임이 연속되면 하나의
+    구간으로 합친다. fps가 원본보다 높거나 같으면 원본 프레임이 하나도 빠지지 않는다.
+    """
+    total_ms = sum(durations)
+    total_slots = max(1, round(total_ms * fps / 1000))
+    ends = []
+    acc = 0
+    for d in durations:
+        acc += d
+        ends.append(acc)
+
+    segments = []  # [src_index, start_slot, end_slot]
+    src = 0
+    for k in range(total_slots):
+        t = (k + 0.5) * 1000 / fps
+        while src < len(ends) - 1 and ends[src] <= t:
+            src += 1
+        if segments and segments[-1][0] == src:
+            segments[-1][2] = k + 1
+        else:
+            segments.append([src, k, k + 1])
+    return segments, total_slots
+
+
+def _exact_palette(frame: Image.Image) -> Optional[Image.Image]:
+    """256색 이하이고 알파가 0/255뿐인 RGBA 프레임을 무손실 팔레트(P) 이미지로 바꾼다.
+
+    조건에 맞지 않거나 결과가 원본과 한 픽셀이라도 다르면 None.
+    """
+    alpha = frame.getchannel("A")
+    if set(v for _, v in alpha.getcolors(256)) - {0, 255}:
+        return None  # 반투명 픽셀이 있으면 RGBA 그대로 둔다
+    has_transparent = alpha.getextrema()[0] == 0
+    opaque_mask = alpha.point(lambda a: 255 if a == 255 else 0)
+    if opaque_mask.getextrema()[1] == 0:
+        return None  # 전부 투명
+    rgb = frame.convert("RGB")
+    # 투명 영역을 불투명 픽셀 중 하나의 색으로 채워, 색 개수에 끼어들지 않게 한다.
+    bbox = opaque_mask.getbbox()
+    fill = None
+    for y in range(bbox[1], bbox[3]):
+        x = next((x for x in range(bbox[0], bbox[2]) if opaque_mask.getpixel((x, y))), None)
+        if x is not None:
+            fill = rgb.getpixel((x, y))
+            break
+    canvas = Image.new("RGB", frame.size, fill)
+    canvas.paste(rgb, mask=opaque_mask)
+    colors = canvas.getcolors(256 - has_transparent)
+    if colors is None:
+        return None
+    # MEDIANCUT은 색 수가 팔레트 크기 이하일 때 원본 색을 그대로 팔레트로 쓴다(검증으로 재확인).
+    out = canvas.quantize(colors=len(colors), method=Image.Quantize.MEDIANCUT,
+                          dither=Image.Dither.NONE)
+    if has_transparent:
+        palette = out.getpalette()[:3 * len(colors)]
+        t_index = len(colors)
+        out.putpalette(palette + [0, 0, 0])
+        out.paste(t_index, mask=alpha.point(lambda a: 255 if a == 0 else 0))
+        out.info["transparency"] = t_index
+    diff = ImageChops.difference(_normalize_transparent(out.convert("RGBA")),
+                                 _normalize_transparent(frame))
+    if diff.getbbox(alpha_only=False) is not None:
+        return None
+    return out
+
+
+def _normalize_transparent(frame: Image.Image) -> Image.Image:
+    """완전 투명 픽셀을 (0,0,0,0)으로 통일한다(투명 픽셀의 RGB는 화면에 영향이 없다)."""
+    bg = Image.new("RGBA", frame.size, (0, 0, 0, 0))
+    return Image.composite(frame, bg, frame.getchannel("A").point(lambda a: 255 if a else 0))
+
+
+def _prepare_image(frame: Image.Image, size, colors):
+    if frame.size != size:
+        frame = frame.resize(size, Image.LANCZOS)
+        # 리사이즈 보간으로 색이 수천 개로 늘어나므로, 원본 GIF 수준(256색)으로 되돌린다.
+        colors = colors or 256
+    if colors:
+        # RGBA를 그대로 양자화(투명도 유지)해 팔레트 이미지로 만든다.
+        return frame.quantize(colors=colors, method=Image.Quantize.FASTOCTREE)
+    # 색상 수 미지정: 무손실 팔레트 변환이 가능할 때만 팔레트 PNG를 쓴다.
+    # (GIF 프레임은 대부분 256색 이하라 화질 손실 없이 용량이 크게 줄어든다.)
+    return _exact_palette(frame) or frame
+
+
+def _encode(image: Image.Image, fmt: str) -> bytes:
+    buf = io.BytesIO()
+    if fmt == "png":
+        image.save(buf, format="PNG", optimize=True)
+    else:
+        if image.mode == "P":
+            image = image.convert("RGBA")
+        image.save(buf, format="WEBP", lossless=True, method=6)
+    return buf.getvalue()
+
+
+def convert_gif_to_lottie(
+    input_path: str,
+    output_path: Optional[str] = None,
+    width: Optional[int] = None,
+    colors: Optional[int] = None,
+    fps: Optional[int] = None,
+    embed_format: str = "png",
+    progress: Optional[Callable[[str], None]] = None,
+) -> ConversionResult:
+    """GIF 파일을 Lottie JSON으로 변환한다. 실패 시 ConversionError."""
+    report = progress or (lambda msg: None)
+    _validate_options(width, colors, fps, embed_format)
+    output_path = output_path or default_output_path(input_path)
+    if os.path.abspath(output_path) == os.path.abspath(input_path):
+        raise ConversionError("출력 파일이 입력 파일과 같습니다.")
+
+    out_dir = os.path.dirname(os.path.abspath(output_path))
+    if not os.path.isdir(out_dir):
+        raise ConversionError(f"출력 폴더가 없습니다: {out_dir}")
+
+    report("1/3: GIF 프레임 읽는 중...")
+    im = _open_gif(input_path)
+    with im:
+        durations = _read_durations(im)
+        src_w, src_h = im.size
+        if width:
+            size = (width, max(1, round(src_h * width / src_w)))
+        else:
+            size = (src_w, src_h)
+        out_fps = fps or _auto_fps(durations)
+        segments, total_slots = _build_segments(durations, out_fps)
+
+        animation = objects.Animation(total_slots, out_fps)
+        animation.width, animation.height = size
+        asset_ids = {}  # 인코딩 결과 해시 → 에셋 id (동일한 프레임은 한 번만 임베드)
+        src_asset = {}  # 원본 프레임 인덱스 → 에셋 id
+        needed = {src for src, _, _ in segments}
+        report(f"2/3: 프레임 인코딩 중... (0/{len(needed)})")
+        for i, frame in _iter_frames(im, max(needed) + 1):
+            if i not in needed:
+                continue
+            data = _encode(_prepare_image(frame, size, colors), embed_format)
+            digest = hashlib.sha1(data).hexdigest()
+            if digest not in asset_ids:
+                asset = objects.assets.Image(f"img_{len(asset_ids)}")
+                asset.width, asset.height = size
+                asset.path = ""
+                asset.file_name = f"data:image/{embed_format};base64," + \
+                    base64.b64encode(data).decode("ascii")
+                asset.is_embedded = True
+                animation.assets.append(asset)
+                asset_ids[digest] = asset.id
+            src_asset[i] = asset_ids[digest]
+            done = len(src_asset)
+            if done % 10 == 0 or done == len(needed):
+                report(f"2/3: 프레임 인코딩 중... ({done}/{len(needed)})")
+
+    layers = []
+    for src, start, end in segments:
+        layer = objects.ImageLayer(src_asset[src])
+        layer.name = f"frame {src}"
+        layer.in_point = start
+        layer.out_point = end
+        layer.start_time = 0
+        layers.append(layer)
+
+    # Lottie 레이어 배열은 위쪽이 앞. 시간이 겹치지 않으므로 순서는 시각적으로 무관하지만
+    # 사람이 보기 쉽도록 시간순으로 둔다.
+    for idx, layer in enumerate(layers):
+        layer.index = idx
+        animation.layers.append(layer)
+
+    report("3/3: JSON 저장 중...")
+    fd, tmp_path = tempfile.mkstemp(suffix=".json", dir=out_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            export_lottie(animation, fp)
+        # mkstemp는 0600으로 만들므로 일반 파일과 같은 권한(umask 반영)으로 맞춘다.
+        umask = os.umask(0)
+        os.umask(umask)
+        os.chmod(tmp_path, 0o666 & ~umask)
+        os.replace(tmp_path, output_path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+    return ConversionResult(
+        output_path=output_path,
+        width=size[0],
+        height=size[1],
+        fps=out_fps,
+        source_frames=len(durations),
+        output_frames=len(segments),
+        unique_images=len(asset_ids),
+        duration_ms=sum(durations),
+        input_size=os.path.getsize(input_path),
+        output_size=os.path.getsize(output_path),
+    )

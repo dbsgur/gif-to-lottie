@@ -1,90 +1,45 @@
-import subprocess
-import os
+"""GIF → Lottie 변환 CLI.
+
+사용법: python convert.py animation.gif [-o result.json] [--width 300] [--colors 64] [--fps 15]
+"""
+
 import argparse
-import tempfile
-import shutil
-from PIL import Image
+import sys
 
-def convert_gif_to_lottie(input_gif_path, output_lottie_path, width=None, colors=None):
-    """
-    gifsicle로 GIF를 최적화(크기/색상 조정)한 후 Lottie로 변환합니다.
-    """
-    if not os.path.exists(input_gif_path):
-        print(f"오류: 입력 파일 '{input_gif_path}'을(를) 찾을 수 없습니다.")
-        return
-    
-    if not shutil.which("gifsicle"):
-        print("오류: 'gifsicle'을 찾을 수 없습니다. (brew install gifsicle)")
-        return
+from gif2lottie import ConversionError, EMBED_FORMATS, convert_gif_to_lottie, default_output_path
 
-    temp_gif_path = None
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="GIF를 Lottie(JSON)로 변환합니다.")
+    parser.add_argument("input", help="입력 GIF 파일 경로")
+    parser.add_argument("-o", "--output", help="출력 Lottie JSON 경로 (기본: 입력파일명.json)")
+    parser.add_argument("--width", type=int, help="가로 크기(px), 세로는 비율 유지")
+    parser.add_argument("--colors", type=int, help="프레임당 색상 수 (2~256)")
+    parser.add_argument("--fps", type=int, help="출력 FPS (1~60, 기본: 원본 속도)")
+    parser.add_argument("--format", choices=EMBED_FORMATS, default="png",
+                        help="임베드 이미지 형식 (기본: png, webp는 더 작지만 일부 플레이어 미지원)")
+    parser.add_argument("-q", "--quiet", action="store_true", help="진행 메시지 숨김")
+    args = parser.parse_args(argv)
+
+    output = args.output or default_output_path(args.input)
     try:
-        print("1/2: Gifsicle로 GIF 최적화 중...")
-        with tempfile.NamedTemporaryFile(suffix=".gif", delete=False) as temp_f:
-            temp_gif_path = temp_f.name
+        result = convert_gif_to_lottie(
+            args.input, output,
+            width=args.width, colors=args.colors, fps=args.fps,
+            embed_format=args.format,
+            progress=None if args.quiet else print,
+        )
+    except ConversionError as e:
+        print(f"오류: {e}", file=sys.stderr)
+        return 1
+    except OSError as e:
+        print(f"파일 오류: {e}", file=sys.stderr)
+        return 1
 
-        gifsicle_command = ["gifsicle", "-O3", "-o", temp_gif_path, input_gif_path]
-        
-        # 사용자가 입력한 옵션 추가
-        if width:
-            gifsicle_command.extend(["--resize-width", str(width)])
-        if colors:
-            gifsicle_command.extend(["--colors", str(colors)])
-        else:
-            # 극단적으로 색상 수를 32색으로 제한하여 용량 감소
-            gifsicle_command.extend(["--colors", "32"])
-        
-        # 기본적으로 크기도 줄여서 용량 감소
-        if not width:
-            gifsicle_command.extend(["--resize-width", "300"])
+    print(f"변환 완료! '{result.output_path}' 파일이 생성되었습니다.")
+    print(result.summary())
+    return 0
 
-        subprocess.run(gifsicle_command, check=True, capture_output=True)
-
-        print("2/2: Lottie로 변환 중...")
-        lottie_command = [
-            "lottie_convert.py", temp_gif_path, output_lottie_path,
-            "--bmp-mode", "external",  # external 모드로 시도
-            "--optimize", "2",  # 최대 최적화
-            "--fps", "10",  # 더 낮은 프레임레이트
-            "--bmp-n-colors", "16"  # 비트맵 색상 수 제한
-        ]
-        
-        subprocess.run(lottie_command, check=True, capture_output=True, text=True, encoding='utf-8')
-        
-        # 파일 크기 비교 출력
-        original_size = os.path.getsize(input_gif_path)
-        lottie_size = os.path.getsize(output_lottie_path)
-        print(f"변환 완료! '{output_lottie_path}' 파일이 생성되었습니다.")
-        print(f"원본 GIF: {original_size:,} bytes")
-        print(f"Lottie JSON: {lottie_size:,} bytes")
-        if lottie_size < original_size:
-            reduction = (1 - lottie_size / original_size) * 100
-            print(f"용량 감소: {reduction:.1f}%")
-        else:
-            increase = (lottie_size / original_size - 1) * 100
-            print(f"용량 증가: {increase:.1f}%")
-
-    except subprocess.CalledProcessError as e:
-        error_output = e.stderr or e.stdout or "알 수 없는 오류"
-        print(f"변환 중 오류가 발생했습니다: {error_output}")
-    except Exception as e:
-        print(f"알 수 없는 오류가 발생했습니다: {e}")
-    finally:
-        if temp_gif_path and os.path.exists(temp_gif_path):
-            os.remove(temp_gif_path)
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Optimize and convert GIF to Lottie.")
-    parser.add_argument("input", help="Input GIF file path.")
-    parser.add_argument("-o", "--output", help="Output Lottie file path.")
-    parser.add_argument("--width", type=int, help="Resize width (optional).")
-    parser.add_argument("--colors", type=int, help="Number of colors (e.g., 256, 128, 64) (optional).")
-    
-    args = parser.parse_args()
-    
-    output_file = args.output
-    if not output_file:
-        base, _ = os.path.splitext(args.input)
-        output_file = base + ".json"
-
-    convert_gif_to_lottie(args.input, output_file, args.width, args.colors) 
+    sys.exit(main())
