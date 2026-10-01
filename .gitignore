@@ -1,0 +1,14 @@
+.qodo/
+.DS_Store
+venv/
+.venv/
+build/
+dist/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# 변환 결과물 / 대용량 샘플
+*.json
+!tests/**/*.json
+hyper_need_sleep.gif
