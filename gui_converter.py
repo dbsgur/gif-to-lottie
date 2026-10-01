@@ -10,7 +10,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
-from gif2lottie import ConversionError, EMBED_FORMATS, convert_gif_to_lottie, default_output_path
+from gif2lottie import ConversionCancelled, ConversionError, EMBED_FORMATS, convert_gif_to_lottie, default_output_path
 
 APP_TITLE = "GIF to Lottie 변환기 v0.4"
 POLL_MS = 50
@@ -27,19 +27,23 @@ def parse_optional_int(text: str, name: str):
 
 
 class ConverterApp:
-    def __init__(self, root: tk.Tk, ask_overwrite=None, show_info=None, show_error=None):
+    def __init__(self, root: tk.Tk, ask_overwrite=None, show_info=None, show_error=None, ask_quit=None):
         self.root = root
         # 테스트에서 대화상자를 대체할 수 있도록 주입 가능하게 둔다.
         self.ask_overwrite = ask_overwrite or (
             lambda path: messagebox.askyesno("덮어쓰기 확인", f"'{os.path.basename(path)}' 파일이 이미 있습니다.\n덮어쓸까요?"))
         self.show_info = show_info or (lambda title, msg: messagebox.showinfo(title, msg))
         self.show_error = show_error or (lambda title, msg: messagebox.showerror(title, msg))
+        self.ask_quit = ask_quit or (
+            lambda: messagebox.askyesno("종료 확인", "변환 중입니다. 취소하고 종료할까요?"))
 
         self.root.title(APP_TITLE)
         self.root.resizable(False, False)
         self.input_file_path = None
         self.worker = None
+        self.cancel_event = threading.Event()
         self.events = queue.Queue()
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         main = tk.Frame(root, padx=15, pady=10)
         main.pack(fill="both", expand=True)
@@ -88,7 +92,7 @@ class ConverterApp:
 
     # --- 변환 -----------------------------------------------------------------
     def start_conversion(self):
-        if self.worker and self.worker.is_alive():
+        if self.is_busy():
             return
         if not self.input_file_path:
             self.show_error("파일 없음", "먼저 GIF 파일을 선택해주세요.")
@@ -109,18 +113,22 @@ class ConverterApp:
             return
 
         self._set_busy(True)
+        self.cancel_event = threading.Event()
+        # daemon이 아닌 스레드: 창을 닫아도 취소 처리(임시 파일 정리)를 마치고 끝난다.
         self.worker = threading.Thread(
-            target=self._run, args=(self.input_file_path, output_path, options), daemon=True)
+            target=self._run, args=(self.input_file_path, output_path, options, self.cancel_event))
         self.worker.start()
         self.root.after(POLL_MS, self._poll)
 
-    def _run(self, input_path, output_path, options):
+    def _run(self, input_path, output_path, options, cancel_event):
         """작업 스레드: Tk 위젯을 직접 건드리지 않고 큐로만 결과를 전달한다."""
         try:
             result = convert_gif_to_lottie(
-                input_path, output_path,
+                input_path, output_path, cancel_event=cancel_event,
                 progress=lambda msg: self.events.put(("progress", msg)), **options)
             self.events.put(("done", result))
+        except ConversionCancelled:
+            self.events.put(("cancelled", None))
         except ConversionError as e:
             self.events.put(("error", str(e)))
         except Exception as e:  # 예상 못한 오류도 사용자에게 보여준다
@@ -142,6 +150,10 @@ class ConverterApp:
                 self.show_info("성공", f"'{os.path.basename(payload.output_path)}' 파일이 생성되었습니다.\n\n"
                                       f"저장 위치: {os.path.dirname(os.path.abspath(payload.output_path))}\n\n"
                                       f"{payload.summary()}")
+            elif kind == "cancelled":
+                finished = True
+                self._set_busy(False)
+                self.status_label.config(text="취소됨")
             elif kind == "error":
                 finished = True
                 self._set_busy(False)
@@ -149,6 +161,16 @@ class ConverterApp:
                 self.show_error("변환 오류", payload)
         if not finished:
             self.root.after(POLL_MS, self._poll)
+
+    def is_busy(self) -> bool:
+        return bool(self.worker and self.worker.is_alive())
+
+    def on_close(self):
+        if self.is_busy():
+            if not self.ask_quit():
+                return
+            self.cancel_event.set()  # 작업 스레드가 임시 파일을 지우고 스스로 끝난다
+        self.root.destroy()
 
     def _set_busy(self, busy: bool):
         state = "disabled" if busy else "normal"

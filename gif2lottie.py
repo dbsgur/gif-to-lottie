@@ -34,11 +34,20 @@ from lottie.exporters.core import export_lottie
 DEFAULT_FRAME_MS = 100
 MIN_FRAME_MS = 20
 MAX_AUTO_FPS = 60
+MAX_DIMENSION = 4096  # 출력 가로/세로 상한(px)
 EMBED_FORMATS = ("png", "webp")
+
+# 결과 파일 권한 계산용. os.umask는 프로세스 전역이라 작업 스레드가 아닌 import 시점에 한 번만 읽는다.
+_UMASK = os.umask(0)
+os.umask(_UMASK)
 
 
 class ConversionError(Exception):
     """사용자에게 그대로 보여줄 수 있는 변환 오류."""
+
+
+class ConversionCancelled(ConversionError):
+    """사용자가 변환을 취소함."""
 
 
 @dataclass
@@ -53,6 +62,7 @@ class ConversionResult:
     duration_ms: int
     input_size: int
     output_size: int
+    truncated: bool = False  # GIF 끝부분이 손상되어 일부 프레임만 읽음
 
     def summary(self) -> str:
         lines = [
@@ -67,6 +77,8 @@ class ConversionResult:
             lines.append(f"용량 감소: {(1 - self.output_size / self.input_size) * 100:.1f}%")
         else:
             lines.append(f"용량 증가: {(self.output_size / self.input_size - 1) * 100:.1f}%")
+        if self.truncated:
+            lines.append("경고: GIF 파일 끝부분이 손상되어 읽을 수 있는 프레임까지만 변환했습니다.")
         return "\n".join(lines)
 
 
@@ -75,8 +87,8 @@ def default_output_path(input_path: str) -> str:
 
 
 def _validate_options(width, colors, fps, embed_format):
-    if width is not None and (not isinstance(width, int) or width < 1 or width > 4096):
-        raise ConversionError("가로 크기는 1~4096 사이의 정수여야 합니다.")
+    if width is not None and (not isinstance(width, int) or not 1 <= width <= MAX_DIMENSION):
+        raise ConversionError(f"가로 크기는 1~{MAX_DIMENSION} 사이의 정수여야 합니다.")
     if colors is not None and (not isinstance(colors, int) or not 2 <= colors <= 256):
         raise ConversionError("색상 수는 2~256 사이의 정수여야 합니다.")
     if fps is not None and (not isinstance(fps, int) or not 1 <= fps <= 60):
@@ -104,8 +116,9 @@ def _open_gif(input_path: str) -> Image.Image:
 
 
 def _read_durations(im: Image.Image):
-    """프레임별 딜레이(ms) 목록. 끝부분이 손상된 GIF는 읽을 수 있는 프레임까지만 쓴다."""
+    """(프레임별 딜레이(ms) 목록, 손상 여부). 끝부분이 손상된 GIF는 읽을 수 있는 프레임까지만 쓴다."""
     durations = []
+    truncated = False
     try:
         for frame in ImageSequence.Iterator(im):
             frame.load()
@@ -113,9 +126,10 @@ def _read_durations(im: Image.Image):
     except Exception as e:
         if not durations:
             raise ConversionError(f"GIF를 읽는 중 오류가 발생했습니다: {e}")
+        truncated = True
     if not durations:
         raise ConversionError("GIF에 프레임이 없습니다.")
-    return durations
+    return durations, truncated
 
 
 def _iter_frames(im: Image.Image, count: int):
@@ -138,7 +152,7 @@ def _build_segments(durations, fps):
     구간으로 합친다. fps가 원본보다 높거나 같으면 원본 프레임이 하나도 빠지지 않는다.
     """
     total_ms = sum(durations)
-    total_slots = max(1, round(total_ms * fps / 1000))
+    total_slots = max(1, math.floor(total_ms * fps / 1000 + 0.5))  # 사사오입(.5는 올림)
     ends = []
     acc = 0
     for d in durations:
@@ -158,45 +172,57 @@ def _build_segments(durations, fps):
     return segments, total_slots
 
 
-def _exact_palette(frame: Image.Image) -> Optional[Image.Image]:
-    """256색 이하이고 알파가 0/255뿐인 RGBA 프레임을 무손실 팔레트(P) 이미지로 바꾼다.
+def _to_palette(frame: Image.Image, max_colors: int, lossless: bool) -> Optional[Image.Image]:
+    """RGBA 프레임을 팔레트(P) 이미지로 바꾼다. 투명도는 GIF처럼 전용 인덱스 하나로 표현한다.
 
-    조건에 맞지 않거나 결과가 원본과 한 픽셀이라도 다르면 None.
+    색상(RGB)만 양자화하고 알파는 따로 다뤄서, 색 수를 줄여도 불투명 픽셀이 투명해지지 않는다.
+    - lossless=True : 원본과 픽셀 단위로 같을 때만 결과를 돌려주고, 아니면 None.
+                      (반투명 픽셀이 있거나 색이 너무 많으면 None)
+    - lossless=False: max_colors 이하로 양자화. 반투명은 알파 128 기준으로 0/255로 나눈다.
     """
     alpha = frame.getchannel("A")
-    if set(v for _, v in alpha.getcolors(256)) - {0, 255}:
-        return None  # 반투명 픽셀이 있으면 RGBA 그대로 둔다
-    has_transparent = alpha.getextrema()[0] == 0
-    opaque_mask = alpha.point(lambda a: 255 if a == 255 else 0)
-    if opaque_mask.getextrema()[1] == 0:
-        return None  # 전부 투명
-    rgb = frame.convert("RGB")
-    # 투명 영역을 불투명 픽셀 중 하나의 색으로 채워, 색 개수에 끼어들지 않게 한다.
+    alpha_values = {v for _, v in alpha.getcolors(256)}
+    if lossless and alpha_values - {0, 255}:
+        return None
+    opaque_mask = alpha.point(lambda a: 255 if a >= 128 else 0)
+    has_transparent = opaque_mask.getextrema()[0] == 0
     bbox = opaque_mask.getbbox()
-    fill = None
-    for y in range(bbox[1], bbox[3]):
-        x = next((x for x in range(bbox[0], bbox[2]) if opaque_mask.getpixel((x, y))), None)
-        if x is not None:
-            fill = rgb.getpixel((x, y))
-            break
-    canvas = Image.new("RGB", frame.size, fill)
+    if bbox is None:  # 전부 투명
+        out = Image.new("P", frame.size, 0)
+        out.putpalette([0, 0, 0])
+        out.info["transparency"] = 0
+        return out
+
+    rgb = frame.convert("RGB")
+    # 투명 영역을 불투명 픽셀 하나의 색으로 채워, 그 영역이 팔레트 색을 차지하지 않게 한다.
+    # (bbox 첫 행에는 반드시 불투명 픽셀이 있다)
+    y = bbox[1]
+    x = next(x for x in range(bbox[0], bbox[2]) if opaque_mask.getpixel((x, y)))
+    canvas = Image.new("RGB", frame.size, rgb.getpixel((x, y)))
     canvas.paste(rgb, mask=opaque_mask)
-    colors = canvas.getcolors(256 - has_transparent)
-    if colors is None:
-        return None
-    # MEDIANCUT은 색 수가 팔레트 크기 이하일 때 원본 색을 그대로 팔레트로 쓴다(검증으로 재확인).
-    out = canvas.quantize(colors=len(colors), method=Image.Quantize.MEDIANCUT,
-                          dither=Image.Dither.NONE)
+
+    n = max_colors - (1 if has_transparent else 0)
+    if lossless:
+        colors = canvas.getcolors(n)
+        if colors is None:
+            return None
+        # MEDIANCUT은 색 수가 팔레트 크기 이하이면 원본 색을 그대로 팔레트로 쓴다(아래에서 재검증).
+        out = canvas.quantize(colors=len(colors), method=Image.Quantize.MEDIANCUT,
+                              dither=Image.Dither.NONE)
+        n = len(colors)
+    else:
+        out = canvas.quantize(colors=n, method=Image.Quantize.FASTOCTREE)
     if has_transparent:
-        palette = out.getpalette()[:3 * len(colors)]
-        t_index = len(colors)
+        palette = (out.getpalette() or [])[:3 * n]
+        palette += [0] * (3 * n - len(palette))
         out.putpalette(palette + [0, 0, 0])
-        out.paste(t_index, mask=alpha.point(lambda a: 255 if a == 0 else 0))
-        out.info["transparency"] = t_index
-    diff = ImageChops.difference(_normalize_transparent(out.convert("RGBA")),
-                                 _normalize_transparent(frame))
-    if diff.getbbox(alpha_only=False) is not None:
-        return None
+        out.paste(n, mask=opaque_mask.point(lambda a: 255 - a))
+        out.info["transparency"] = n
+    if lossless:
+        diff = ImageChops.difference(_normalize_transparent(out.convert("RGBA")),
+                                     _normalize_transparent(frame))
+        if diff.getbbox(alpha_only=False) is not None:
+            return None
     return out
 
 
@@ -212,11 +238,10 @@ def _prepare_image(frame: Image.Image, size, colors):
         # 리사이즈 보간으로 색이 수천 개로 늘어나므로, 원본 GIF 수준(256색)으로 되돌린다.
         colors = colors or 256
     if colors:
-        # RGBA를 그대로 양자화(투명도 유지)해 팔레트 이미지로 만든다.
-        return frame.quantize(colors=colors, method=Image.Quantize.FASTOCTREE)
+        return _to_palette(frame, colors, lossless=False)
     # 색상 수 미지정: 무손실 팔레트 변환이 가능할 때만 팔레트 PNG를 쓴다.
     # (GIF 프레임은 대부분 256색 이하라 화질 손실 없이 용량이 크게 줄어든다.)
-    return _exact_palette(frame) or frame
+    return _to_palette(frame, 256, lossless=True) or frame
 
 
 def _encode(image: Image.Image, fmt: str) -> bytes:
@@ -230,6 +255,12 @@ def _encode(image: Image.Image, fmt: str) -> bytes:
     return buf.getvalue()
 
 
+def _same_file(a: str, b: str) -> bool:
+    if os.path.exists(a) and os.path.exists(b):
+        return os.path.samefile(a, b)  # 심볼릭 링크, 대소문자만 다른 경로 등
+    return os.path.realpath(a) == os.path.realpath(b)
+
+
 def convert_gif_to_lottie(
     input_path: str,
     output_path: Optional[str] = None,
@@ -238,27 +269,53 @@ def convert_gif_to_lottie(
     fps: Optional[int] = None,
     embed_format: str = "png",
     progress: Optional[Callable[[str], None]] = None,
+    cancel_event=None,
 ) -> ConversionResult:
-    """GIF 파일을 Lottie JSON으로 변환한다. 실패 시 ConversionError."""
-    report = progress or (lambda msg: None)
+    """GIF 파일을 Lottie JSON으로 변환한다.
+
+    실패 시 ConversionError, cancel_event(threading.Event)가 설정되면 ConversionCancelled.
+    어떤 경우든 실패하면 출력 파일은 건드리지 않고 임시 파일도 남기지 않는다.
+    """
     _validate_options(width, colors, fps, embed_format)
     output_path = output_path or default_output_path(input_path)
-    if os.path.abspath(output_path) == os.path.abspath(input_path):
+    if _same_file(input_path, output_path):
         raise ConversionError("출력 파일이 입력 파일과 같습니다.")
-
-    out_dir = os.path.dirname(os.path.abspath(output_path))
+    # 출력이 심볼릭 링크면 링크 자체가 아니라 가리키는 파일을 갱신한다.
+    target_path = os.path.realpath(output_path)
+    out_dir = os.path.dirname(target_path)
     if not os.path.isdir(out_dir):
-        raise ConversionError(f"출력 폴더가 없습니다: {out_dir}")
+        raise ConversionError(f"출력 폴더가 없습니다: {os.path.dirname(os.path.abspath(output_path))}")
+    try:
+        return _convert(input_path, output_path, target_path, width, colors, fps,
+                        embed_format, progress or (lambda msg: None), cancel_event)
+    except ConversionError:
+        raise
+    except MemoryError:
+        raise ConversionError("메모리가 부족합니다. 가로 크기나 FPS를 줄여서 다시 시도하세요.")
+    except Exception as e:  # Pillow의 ValueError/OSError, DecompressionBombError 등
+        raise ConversionError(f"변환 중 오류가 발생했습니다: {e}") from e
 
+
+def _convert(input_path, output_path, target_path, width, colors, fps, embed_format,
+             report, cancel_event):
+    def check_cancel():
+        if cancel_event is not None and cancel_event.is_set():
+            raise ConversionCancelled("변환이 취소되었습니다.")
+
+    input_size = os.path.getsize(input_path) if os.path.isfile(input_path) else 0
     report("1/3: GIF 프레임 읽는 중...")
     im = _open_gif(input_path)
     with im:
-        durations = _read_durations(im)
+        durations, truncated = _read_durations(im)
         src_w, src_h = im.size
         if width:
             size = (width, max(1, round(src_h * width / src_w)))
         else:
             size = (src_w, src_h)
+        if max(size) > MAX_DIMENSION:
+            raise ConversionError(
+                f"출력 크기 {size[0]}x{size[1]}가 너무 큽니다(최대 {MAX_DIMENSION}px). "
+                "가로 크기를 줄여주세요.")
         out_fps = fps or _auto_fps(durations)
         segments, total_slots = _build_segments(durations, out_fps)
 
@@ -269,6 +326,7 @@ def convert_gif_to_lottie(
         needed = {src for src, _, _ in segments}
         report(f"2/3: 프레임 인코딩 중... (0/{len(needed)})")
         for i, frame in _iter_frames(im, max(needed) + 1):
+            check_cancel()
             if i not in needed:
                 continue
             data = _encode(_prepare_image(frame, size, colors), embed_format)
@@ -287,31 +345,25 @@ def convert_gif_to_lottie(
             if done % 10 == 0 or done == len(needed):
                 report(f"2/3: 프레임 인코딩 중... ({done}/{len(needed)})")
 
-    layers = []
-    for src, start, end in segments:
+    # 레이어는 시간순으로 둔다(시간 구간이 겹치지 않으므로 순서는 화면에 영향 없음).
+    for idx, (src, start, end) in enumerate(segments):
         layer = objects.ImageLayer(src_asset[src])
         layer.name = f"frame {src}"
+        layer.index = idx
         layer.in_point = start
         layer.out_point = end
         layer.start_time = 0
-        layers.append(layer)
-
-    # Lottie 레이어 배열은 위쪽이 앞. 시간이 겹치지 않으므로 순서는 시각적으로 무관하지만
-    # 사람이 보기 쉽도록 시간순으로 둔다.
-    for idx, layer in enumerate(layers):
-        layer.index = idx
         animation.layers.append(layer)
 
+    check_cancel()
     report("3/3: JSON 저장 중...")
-    fd, tmp_path = tempfile.mkstemp(suffix=".json", dir=out_dir)
+    fd, tmp_path = tempfile.mkstemp(suffix=".json.tmp", dir=os.path.dirname(target_path))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fp:
             export_lottie(animation, fp)
-        # mkstemp는 0600으로 만들므로 일반 파일과 같은 권한(umask 반영)으로 맞춘다.
-        umask = os.umask(0)
-        os.umask(umask)
-        os.chmod(tmp_path, 0o666 & ~umask)
-        os.replace(tmp_path, output_path)
+        check_cancel()
+        os.chmod(tmp_path, 0o666 & ~_UMASK)  # mkstemp 기본값 0600 대신 일반 파일 권한
+        os.replace(tmp_path, target_path)
     except BaseException:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
@@ -326,6 +378,7 @@ def convert_gif_to_lottie(
         output_frames=len(segments),
         unique_images=len(asset_ids),
         duration_ms=sum(durations),
-        input_size=os.path.getsize(input_path),
-        output_size=os.path.getsize(output_path),
+        input_size=input_size,
+        output_size=os.path.getsize(target_path),
+        truncated=truncated,
     )

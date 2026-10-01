@@ -31,7 +31,10 @@ def app():
                      show_error=lambda t, m: calls["error"].append((t, m)))
     a.calls, a.answer = calls, answer
     yield a
-    root.destroy()
+    try:
+        root.destroy()
+    except tk.TclError:
+        pass  # 테스트에서 이미 창을 닫은 경우
 
 
 def pump(app, timeout=30):
@@ -137,3 +140,44 @@ def test_broken_gif_shows_error_and_recovers(app, tmp_path):
     assert app.calls["error"][0][0] == "변환 오류"
     assert app.status_label["text"] == "오류 발생"
     assert str(app.convert_button["state"]) == "normal"
+
+
+def test_close_during_conversion_cancels(app, tmp_path, monkeypatch):
+    import gui_converter
+    from gif2lottie import ConversionCancelled
+    started = threading.Event()
+    seen = {}
+
+    def slow_convert(inp, out, cancel_event=None, progress=None, **kw):
+        seen["event"] = cancel_event
+        started.set()
+        assert cancel_event.wait(10), "취소 신호가 오지 않음"
+        raise ConversionCancelled("취소")
+    monkeypatch.setattr(gui_converter, "convert_gif_to_lottie", slow_convert)
+    app.ask_quit = lambda: True
+    app.set_input(str(make_gif(tmp_path / "q.gif")))
+    app.start_conversion()
+    assert started.wait(5)
+    worker = app.worker
+    assert not worker.daemon
+    app.on_close()  # 창 닫기 → 취소 후 종료
+    worker.join(5)
+    assert not worker.is_alive() and seen["event"].is_set()
+
+
+def test_close_declined_keeps_running(app, tmp_path, monkeypatch):
+    import gui_converter
+    release = threading.Event()
+
+    def slow_convert(inp, out, cancel_event=None, progress=None, **kw):
+        release.wait(10)
+        raise gui_converter.ConversionError("stop")
+    monkeypatch.setattr(gui_converter, "convert_gif_to_lottie", slow_convert)
+    app.ask_quit = lambda: False
+    app.set_input(str(make_gif(tmp_path / "q2.gif")))
+    app.start_conversion()
+    app.on_close()
+    assert not app.cancel_event.is_set()
+    assert app.root.winfo_exists()
+    release.set()
+    pump(app)

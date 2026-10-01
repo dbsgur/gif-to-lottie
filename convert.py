@@ -32,13 +32,13 @@ def main(argv=None) -> int:
     except ConversionError as e:
         print(f"오류: {e}", file=sys.stderr)
         return 1
-    except OSError as e:
-        print(f"파일 오류: {e}", file=sys.stderr)
+    except Exception as e:  # 예상 못한 오류도 traceback 대신 메시지로
+        print(f"알 수 없는 오류: {e}", file=sys.stderr)
         return 1
 
     print(f"변환 완료! '{result.output_path}' 파일이 생성되었습니다.")
     print(result.summary())
-    return 0
+    return 0  # 손상된 GIF 일부만 변환한 경우에도 성공(요약에 경고 표시)
 
 
 if __name__ == "__main__":

@@ -316,3 +316,152 @@ def test_cli_options(tmp_path):
 def test_cli_error_exit_code(tmp_path, capsys):
     assert convert.main([str(tmp_path / "missing.gif")]) == 1
     assert "오류" in capsys.readouterr().err
+
+
+# --- 리뷰에서 발견된 문제의 회귀 테스트 -------------------------------------------
+
+def make_gradient_gif(path, n=3, size=(60, 60)):
+    """많은 색 + 투명 배경 원형 GIF (양자화 시 알파가 망가지는지 확인용)"""
+    frames = []
+    for i in range(n):
+        im = Image.new("RGBA", size, (0, 0, 0, 0))
+        for y in range(size[1]):
+            for x in range(size[0]):
+                if (x - 30) ** 2 + (y - 30) ** 2 < 25 ** 2:
+                    im.putpixel((x, y), ((x * 4 + i * 20) % 256, (y * 4) % 256, (x + y) % 256, 255))
+        frames.append(im)
+    frames[0].save(path, save_all=True, append_images=frames[1:], duration=100, loop=0, disposal=2)
+    return path
+
+
+@pytest.mark.parametrize("kwargs", [dict(colors=2), dict(colors=4), dict(width=30), dict(width=90)])
+def test_quantize_and_resize_keep_alpha_binary(tmp_path, kwargs):
+    gif = make_gradient_gif(tmp_path / "grad.gif")
+    convert_gif_to_lottie(str(gif), str(tmp_path / "g.json"), **kwargs)
+    data = load(tmp_path / "g.json")
+    src = source_frames(str(gif))[0][0]
+    img = frame_at(data, 0)
+    if img.size != src.size:
+        src = src.resize(img.size, Image.LANCZOS)
+    alpha_values = {v for _, v in img.getchannel("A").getcolors(256)}
+    assert alpha_values <= {0, 255}, alpha_values
+    # 원본에서 확실히 불투명한(>=128) 픽셀이 투명해지면 안 되고, 그 반대도 안 된다
+    s_a, o_a = src.getchannel("A"), img.getchannel("A")
+    w, h = img.size
+    flipped = sum(1 for y in range(h) for x in range(w)
+                  if (s_a.getpixel((x, y)) >= 128) != (o_a.getpixel((x, y)) == 255))
+    assert flipped == 0
+    if "colors" in kwargs:
+        opaque_colors = {c for _, c in img.getcolors(1 << 16) if c[3] == 255}
+        assert len(opaque_colors) <= kwargs["colors"]
+
+
+def test_symlink_to_input_as_output_rejected(tmp_path):
+    gif = make_gif(tmp_path / "real.gif")
+    link = tmp_path / "link.json"
+    link.symlink_to(gif)
+    with pytest.raises(ConversionError, match="같습니다"):
+        convert_gif_to_lottie(str(gif), str(link))
+    assert Image.open(gif).format == "GIF"
+
+
+def test_case_insensitive_same_file_rejected(tmp_path):
+    gif = make_gif(tmp_path / "case.gif")
+    upper = tmp_path / "CASE.GIF"
+    if not upper.exists():
+        pytest.skip("대소문자 구분 파일시스템")
+    with pytest.raises(ConversionError, match="같습니다"):
+        convert_gif_to_lottie(str(gif), str(upper))
+    assert Image.open(gif).format == "GIF"
+
+
+def test_symlinked_output_updates_target(tmp_path):
+    gif = make_gif(tmp_path / "s.gif")
+    target = tmp_path / "target.json"
+    target.write_text("old")
+    link = tmp_path / "link.json"
+    link.symlink_to(target)
+    convert_gif_to_lottie(str(gif), str(link))
+    assert link.is_symlink()
+    assert load(target)["op"] == 4
+
+
+def test_input_size_reported_correctly(tmp_path):
+    gif = make_gif(tmp_path / "sz.gif")
+    res = convert_gif_to_lottie(str(gif), str(tmp_path / "sz.json"))
+    assert res.input_size == os.path.getsize(gif)
+
+
+def test_too_large_output_rejected(tmp_path):
+    gif = tmp_path / "tall.gif"
+    Image.new("RGB", (1, 3000), (1, 2, 3)).save(gif)
+    with pytest.raises(ConversionError, match="너무 큽니다"):
+        convert_gif_to_lottie(str(gif), str(tmp_path / "tall.json"), width=100)
+
+
+def test_unexpected_pillow_error_is_wrapped(tmp_path, monkeypatch):
+    import gif2lottie
+
+    def boom(*a, **kw):
+        raise ValueError("encoder exploded")
+    monkeypatch.setattr(gif2lottie, "_encode", boom)
+    gif = make_gif(tmp_path / "e.gif")
+    with pytest.raises(ConversionError, match="encoder exploded"):
+        convert_gif_to_lottie(str(gif), str(tmp_path / "e.json"))
+    assert sorted(os.listdir(tmp_path)) == ["e.gif"]
+
+
+def test_webp_dimension_limit_cli_message(tmp_path, capsys):
+    gif = tmp_path / "long.gif"
+    Image.new("RGB", (1, 3000)).save(gif)
+    # 3000px 세로는 허용 범위지만 width 지정 시 상한 초과 → traceback 없이 오류 메시지
+    assert convert.main([str(gif), "--width", "8", "--format", "webp", "-q"]) == 1
+    assert "오류" in capsys.readouterr().err
+
+
+def test_cancel_leaves_no_files(tmp_path):
+    import threading
+    from gif2lottie import ConversionCancelled
+    gif = make_gif(tmp_path / "c.gif")
+    out = tmp_path / "c.json"
+    out.write_text("keep")
+    ev = threading.Event()
+    ev.set()
+    with pytest.raises(ConversionCancelled):
+        convert_gif_to_lottie(str(gif), str(out), cancel_event=ev)
+    assert out.read_text() == "keep"
+    assert sorted(os.listdir(tmp_path)) == ["c.gif", "c.json"]
+
+
+def test_cancel_during_save_removes_temp(tmp_path, monkeypatch):
+    import threading
+    import gif2lottie
+    from gif2lottie import ConversionCancelled
+    ev = threading.Event()
+    real_export = gif2lottie.export_lottie
+
+    def export_then_cancel(anim, fp):
+        real_export(anim, fp)
+        ev.set()  # 저장 도중 창을 닫은 상황
+    monkeypatch.setattr(gif2lottie, "export_lottie", export_then_cancel)
+    gif = make_gif(tmp_path / "c2.gif")
+    with pytest.raises(ConversionCancelled):
+        convert_gif_to_lottie(str(gif), str(tmp_path / "c2.json"), cancel_event=ev)
+    assert sorted(os.listdir(tmp_path)) == ["c2.gif"]
+
+
+def test_truncated_flag_and_warning(tmp_path):
+    gif = make_gif(tmp_path / "tr2.gif", n=6)
+    raw = gif.read_bytes()
+    gif.write_bytes(raw[: int(len(raw) * 0.7)])
+    res = convert_gif_to_lottie(str(gif), str(tmp_path / "tr2.json"))
+    assert res.truncated and "손상" in res.summary()
+    ok = convert_gif_to_lottie(str(make_gif(tmp_path / "ok.gif")), str(tmp_path / "ok.json"))
+    assert not ok.truncated and "손상" not in ok.summary()
+
+
+def test_total_duration_rounds_half_up(tmp_path):
+    gif = make_gif(tmp_path / "rd.gif", n=2, durations=[110, 20])
+    convert_gif_to_lottie(str(gif), str(tmp_path / "rd.json"))
+    data = load(tmp_path / "rd.json")
+    assert data["fr"] == 50 and data["op"] == 7  # 130ms * 50fps = 6.5 → 7
