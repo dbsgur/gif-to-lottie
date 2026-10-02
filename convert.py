@@ -14,7 +14,7 @@ def main(argv=None) -> int:
     parser.add_argument("input", help="입력 GIF 파일 경로")
     parser.add_argument("-o", "--output", help="출력 Lottie JSON 경로 (기본: 입력파일명.json)")
     parser.add_argument("--width", type=int, help="가로 크기(px), 세로는 비율 유지")
-    parser.add_argument("--colors", type=int, help="프레임당 색상 수 (2~256)")
+    parser.add_argument("--colors", type=int, help="프레임당 색상 수 (2~256, 투명 영역이 있으면 투명색 1개 포함)")
     parser.add_argument("--fps", type=int, help="출력 FPS (1~60, 기본: 원본 속도)")
     parser.add_argument("--format", choices=EMBED_FORMATS, default="png",
                         help="임베드 이미지 형식 (기본: png, webp는 더 작지만 일부 플레이어 미지원)")

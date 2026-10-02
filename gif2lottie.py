@@ -115,14 +115,17 @@ def _open_gif(input_path: str) -> Image.Image:
     return im
 
 
-def _read_durations(im: Image.Image):
+def _read_durations(im: Image.Image, check_cancel=lambda: None):
     """(프레임별 딜레이(ms) 목록, 손상 여부). 끝부분이 손상된 GIF는 읽을 수 있는 프레임까지만 쓴다."""
     durations = []
     truncated = False
     try:
         for frame in ImageSequence.Iterator(im):
+            check_cancel()
             frame.load()
             durations.append(_frame_ms(frame))
+    except ConversionError:
+        raise
     except Exception as e:
         if not durations:
             raise ConversionError(f"GIF를 읽는 중 오류가 발생했습니다: {e}")
@@ -211,7 +214,10 @@ def _to_palette(frame: Image.Image, max_colors: int, lossless: bool) -> Optional
                               dither=Image.Dither.NONE)
         n = len(colors)
     else:
-        out = canvas.quantize(colors=n, method=Image.Quantize.FASTOCTREE)
+        # 팔레트는 불투명 영역(bbox)에서만 뽑는다. 넓은 투명 영역의 채움색이 팔레트를 독차지하면
+        # 실제 그림에 쓸 색이 모자라기 때문. 그 팔레트로 전체를 매핑한다.
+        palette_src = canvas.crop(bbox).quantize(colors=n, method=Image.Quantize.FASTOCTREE)
+        out = canvas.quantize(palette=palette_src, dither=Image.Dither.NONE)
     if has_transparent:
         palette = (out.getpalette() or [])[:3 * n]
         palette += [0] * (3 * n - len(palette))
@@ -283,8 +289,12 @@ def convert_gif_to_lottie(
     # 출력이 심볼릭 링크면 링크 자체가 아니라 가리키는 파일을 갱신한다.
     target_path = os.path.realpath(output_path)
     out_dir = os.path.dirname(target_path)
+    if os.path.islink(target_path):  # 순환 심볼릭 링크 등 해석 불가
+        raise ConversionError(f"출력 경로의 심볼릭 링크를 해석할 수 없습니다: {output_path}")
+    if os.path.isdir(target_path) or output_path.endswith(os.sep):
+        raise ConversionError(f"출력 경로가 폴더입니다. 파일 이름을 지정하세요: {output_path}")
     if not os.path.isdir(out_dir):
-        raise ConversionError(f"출력 폴더가 없습니다: {os.path.dirname(os.path.abspath(output_path))}")
+        raise ConversionError(f"출력 폴더가 없습니다: {out_dir}")
     try:
         return _convert(input_path, output_path, target_path, width, colors, fps,
                         embed_format, progress or (lambda msg: None), cancel_event)
@@ -306,7 +316,7 @@ def _convert(input_path, output_path, target_path, width, colors, fps, embed_for
     report("1/3: GIF 프레임 읽는 중...")
     im = _open_gif(input_path)
     with im:
-        durations, truncated = _read_durations(im)
+        # 프레임을 디코딩하기 전에(헤더 정보만으로) 크기를 검사해 거대한 GIF로 메모리를 낭비하지 않는다.
         src_w, src_h = im.size
         if width:
             size = (width, max(1, round(src_h * width / src_w)))
@@ -316,6 +326,7 @@ def _convert(input_path, output_path, target_path, width, colors, fps, embed_for
             raise ConversionError(
                 f"출력 크기 {size[0]}x{size[1]}가 너무 큽니다(최대 {MAX_DIMENSION}px). "
                 "가로 크기를 줄여주세요.")
+        durations, truncated = _read_durations(im, check_cancel)
         out_fps = fps or _auto_fps(durations)
         segments, total_slots = _build_segments(durations, out_fps)
 

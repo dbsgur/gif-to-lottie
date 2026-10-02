@@ -465,3 +465,73 @@ def test_total_duration_rounds_half_up(tmp_path):
     convert_gif_to_lottie(str(gif), str(tmp_path / "rd.json"))
     data = load(tmp_path / "rd.json")
     assert data["fr"] == 50 and data["op"] == 7  # 130ms * 50fps = 6.5 → 7
+
+
+# --- 2차 리뷰 회귀 테스트 -----------------------------------------------------------
+
+def test_huge_gif_rejected_before_decoding(tmp_path, monkeypatch):
+    import gif2lottie
+    gif = tmp_path / "huge.gif"
+    Image.new("P", (5000, 10)).save(gif)
+    called = []
+    monkeypatch.setattr(gif2lottie, "_read_durations", lambda *a, **k: called.append(1))
+    with pytest.raises(ConversionError, match="너무 큽니다"):
+        convert_gif_to_lottie(str(gif), str(tmp_path / "huge.json"))
+    assert not called, "프레임 디코딩 전에 거부해야 한다"
+
+
+def test_cancel_during_frame_reading(tmp_path, monkeypatch):
+    import threading
+    import gif2lottie
+    from gif2lottie import ConversionCancelled
+    ev = threading.Event()
+    real = gif2lottie._frame_ms
+
+    def frame_ms_then_cancel(frame):
+        ev.set()
+        return real(frame)
+    monkeypatch.setattr(gif2lottie, "_frame_ms", frame_ms_then_cancel)
+    gif = make_gif(tmp_path / "cr.gif", n=5)
+    with pytest.raises(ConversionCancelled):
+        convert_gif_to_lottie(str(gif), str(tmp_path / "cr.json"), cancel_event=ev)
+
+
+@pytest.mark.parametrize("suffix", ["", "/"])
+def test_output_is_directory(tmp_path, suffix):
+    gif = make_gif(tmp_path / "d.gif")
+    (tmp_path / "outdir").mkdir()
+    with pytest.raises(ConversionError, match="폴더입니다"):
+        convert_gif_to_lottie(str(gif), str(tmp_path / "outdir") + suffix)
+
+
+def test_missing_dir_message_names_real_missing_dir(tmp_path):
+    gif = make_gif(tmp_path / "m.gif")
+    link = tmp_path / "dangling.json"
+    link.symlink_to(tmp_path / "nowhere" / "x.json")
+    with pytest.raises(ConversionError, match="nowhere"):
+        convert_gif_to_lottie(str(gif), str(link))
+
+
+def test_symlink_loop_output_rejected(tmp_path):
+    gif = make_gif(tmp_path / "l.gif")
+    a, b = tmp_path / "loop1", tmp_path / "loop2"
+    a.symlink_to(b)
+    b.symlink_to(a)
+    with pytest.raises(ConversionError, match="심볼릭 링크"):
+        convert_gif_to_lottie(str(gif), str(a))
+    assert a.is_symlink()
+
+
+def test_lossy_palette_not_wasted_on_transparent_area(tmp_path):
+    # 큰 투명 캔버스 위 작은 그라데이션: 팔레트가 그림 색에 쓰여야 한다
+    size = (200, 200)
+    im = Image.new("RGBA", size, (0, 0, 0, 0))
+    for y in range(80, 120):
+        for x in range(80, 120):
+            im.putpixel((x, y), ((x - 80) * 6, (y - 80) * 6, 128, 255))
+    gif = tmp_path / "sp.gif"
+    im.save(gif)
+    convert_gif_to_lottie(str(gif), str(tmp_path / "sp.json"), colors=4)
+    out = frame_at(load(tmp_path / "sp.json"), 0)
+    visible = {out.getpixel((x, y))[:3] for y in range(80, 120) for x in range(80, 120)}
+    assert len(visible) == 3  # 4색 = 투명 1 + 그림 3

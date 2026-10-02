@@ -166,11 +166,17 @@ class ConverterApp:
         return bool(self.worker and self.worker.is_alive())
 
     def on_close(self):
-        if self.is_busy():
-            if not self.ask_quit():
-                return
-            self.cancel_event.set()  # 작업 스레드가 임시 파일을 지우고 스스로 끝난다
-        self.root.destroy()
+        if getattr(self, "_closing", False):  # 확인 대화상자 중 닫기가 또 눌린 경우
+            return
+        self._closing = True
+        try:
+            if self.is_busy():
+                if not self.ask_quit():
+                    return
+                self.cancel_event.set()  # 작업 스레드가 임시 파일을 지우고 스스로 끝난다
+            self.root.destroy()
+        finally:
+            self._closing = False
 
     def _set_busy(self, busy: bool):
         state = "disabled" if busy else "normal"

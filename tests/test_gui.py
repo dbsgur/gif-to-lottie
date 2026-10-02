@@ -181,3 +181,24 @@ def test_close_declined_keeps_running(app, tmp_path, monkeypatch):
     assert app.root.winfo_exists()
     release.set()
     pump(app)
+
+
+def test_reentrant_close_is_harmless(app, tmp_path, monkeypatch):
+    import gui_converter
+    release = threading.Event()
+
+    def slow_convert(inp, out, cancel_event=None, progress=None, **kw):
+        cancel_event.wait(10)
+        raise gui_converter.ConversionCancelled("x")
+    monkeypatch.setattr(gui_converter, "convert_gif_to_lottie", slow_convert)
+
+    def ask_quit_and_click_close_again():
+        app.on_close()  # 대화상자 표시 중 닫기 버튼이 또 눌림
+        return True
+    app.ask_quit = ask_quit_and_click_close_again
+    app.set_input(str(make_gif(tmp_path / "rc.gif")))
+    app.start_conversion()
+    worker = app.worker
+    app.on_close()  # TclError 없이 한 번만 닫혀야 한다
+    worker.join(5)
+    assert not worker.is_alive()
