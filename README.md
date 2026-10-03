@@ -7,6 +7,11 @@ GIF 애니메이션을 Lottie(JSON) 파일로 변환합니다. 명령줄(CLI)과
 - 크기·색상 수·FPS를 줄여 용량을 조절할 수 있습니다.
 - 외부 프로그램(gifsicle 등) 없이 Python 패키지만으로 동작합니다.
 
+![원본 GIF와 변환된 Lottie 비교](docs/images/demo.gif)
+
+> 왼쪽은 Chrome이 디코딩한 원본 `test.gif`, 오른쪽은 이 도구로 변환한 Lottie를
+> [lottie-web](https://github.com/airbnb/lottie-web) 플레이어로 재생한 화면입니다(옵션 없이 변환, 픽셀 단위 동일).
+
 ## 동작 방식
 
 1. GIF의 각 프레임을 합성합니다(디스포절, 투명도, 부분 프레임 처리 포함).
@@ -61,6 +66,25 @@ python convert.py animation.gif -o result.json --width 300 --fps 15 --colors 64
 `--width`를 지정하면 리사이즈로 늘어난 색을 256색으로 다시 줄입니다(원본 GIF와 같은 수준).
 
 변환이 끝나면 크기, FPS, 길이, 프레임 수, 용량 변화를 출력합니다.
+
+```text
+$ python convert.py test.gif -q
+변환 완료! 'test.json' 파일이 생성되었습니다.
+크기: 185x256, 34fps, 길이 2.64초
+프레임: 원본 61개 → 출력 61개 (임베드 이미지 61개)
+원본 GIF: 384,880 bytes
+Lottie JSON: 714,263 bytes
+용량 증가: 85.6%
+
+$ python convert.py test.gif -q --width 120 --colors 32 --fps 12 -o small.json
+변환 완료! 'small.json' 파일이 생성되었습니다.
+크기: 120x166, 12fps, 길이 2.64초
+프레임: 원본 61개 → 출력 24개 (임베드 이미지 24개)
+원본 GIF: 384,880 bytes
+Lottie JSON: 119,780 bytes
+용량 감소: 68.9%
+```
+
 성공하면 종료 코드 0, 실패하면 1을 반환하고 오류 메시지를 stderr로 출력합니다.
 
 ## GUI
@@ -108,6 +132,7 @@ python setup.py py2app     # → dist/GIF to Lottie.app
 | `setup.py` | py2app 빌드 설정 |
 | `tests/` | pytest 테스트 (변환, CLI, GUI) |
 | `test.gif` | 테스트용 샘플 GIF |
+| `docs/images/` | README 이미지 |
 
 ## 테스트
 
