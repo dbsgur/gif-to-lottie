@@ -202,3 +202,12 @@ def test_reentrant_close_is_harmless(app, tmp_path, monkeypatch):
     app.on_close()  # TclError 없이 한 번만 닫혀야 한다
     worker.join(5)
     assert not worker.is_alive()
+
+
+def test_display_dir_abbreviates_home(tmp_path):
+    from gui_converter import display_dir
+    home = os.path.expanduser("~")
+    assert display_dir(os.path.join(home, "a", "b.json")) == os.path.join("~", "a")
+    assert display_dir(os.path.join(home, "b.json")) == "~"
+    assert display_dir("/opt/x/b.json") == "/opt/x"
+    assert display_dir(home + "x/b.json") == home + "x"  # 이름만 비슷한 폴더는 그대로

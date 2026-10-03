@@ -26,6 +26,15 @@ def parse_optional_int(text: str, name: str):
         raise ConversionError(f"{name}에는 정수만 입력할 수 있습니다: '{text}'")
 
 
+def display_dir(path: str) -> str:
+    """저장 폴더를 보기 좋게: 홈 폴더 아래면 ~로 줄인다."""
+    folder = os.path.dirname(os.path.abspath(path))
+    home = os.path.expanduser("~")
+    if folder == home or folder.startswith(home + os.sep):
+        return "~" + folder[len(home):]
+    return folder
+
+
 class ConverterApp:
     def __init__(self, root: tk.Tk, ask_overwrite=None, show_info=None, show_error=None, ask_quit=None):
         self.root = root
@@ -39,6 +48,7 @@ class ConverterApp:
 
         self.root.title(APP_TITLE)
         self.root.resizable(False, False)
+        self.root.minsize(360, 0)  # 너무 좁으면 창 제목이 잘린다
         self.input_file_path = None
         self.worker = None
         self.cancel_event = threading.Event()
@@ -148,7 +158,7 @@ class ConverterApp:
                 self._set_busy(False)
                 self.status_label.config(text="변환 완료!")
                 self.show_info("성공", f"'{os.path.basename(payload.output_path)}' 파일이 생성되었습니다.\n\n"
-                                      f"저장 위치: {os.path.dirname(os.path.abspath(payload.output_path))}\n\n"
+                                      f"저장 위치:\n{display_dir(payload.output_path)}\n\n"
                                       f"{payload.summary()}")
             elif kind == "cancelled":
                 finished = True
