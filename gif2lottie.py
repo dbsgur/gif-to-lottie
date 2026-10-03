@@ -50,6 +50,27 @@ class ConversionCancelled(ConversionError):
     """사용자가 변환을 취소함."""
 
 
+class Progress(str):
+    """진행 메시지. 문자열로 그대로 출력할 수 있고, GUI용으로 단계/진척도도 담는다.
+
+    stage: 1(읽기) / 2(인코딩) / 3(저장), done/total: 2단계의 처리한 프레임 수 / 전체 수
+    """
+
+    def __new__(cls, stage: int, text: str, done: int = 0, total: int = 0):
+        obj = super().__new__(cls, f"{stage}/3: {text}")
+        obj.stage, obj.done, obj.total = stage, done, total
+        return obj
+
+    @property
+    def fraction(self) -> float:
+        """전체 작업 대비 진행률(0~1). 인코딩이 대부분의 시간을 차지한다."""
+        if self.stage == 1:
+            return 0.0
+        if self.stage == 2:
+            return min(0.95, 0.05 + 0.9 * (self.done / self.total if self.total else 0))
+        return 0.95
+
+
 @dataclass
 class ConversionResult:
     output_path: str
@@ -313,7 +334,7 @@ def _convert(input_path, output_path, target_path, width, colors, fps, embed_for
             raise ConversionCancelled("변환이 취소되었습니다.")
 
     input_size = os.path.getsize(input_path) if os.path.isfile(input_path) else 0
-    report("1/3: GIF 프레임 읽는 중...")
+    report(Progress(1, "GIF 프레임 읽는 중..."))
     im = _open_gif(input_path)
     with im:
         # 프레임을 디코딩하기 전에(헤더 정보만으로) 크기를 검사해 거대한 GIF로 메모리를 낭비하지 않는다.
@@ -335,7 +356,7 @@ def _convert(input_path, output_path, target_path, width, colors, fps, embed_for
         asset_ids = {}  # 인코딩 결과 해시 → 에셋 id (동일한 프레임은 한 번만 임베드)
         src_asset = {}  # 원본 프레임 인덱스 → 에셋 id
         needed = {src for src, _, _ in segments}
-        report(f"2/3: 프레임 인코딩 중... (0/{len(needed)})")
+        report(Progress(2, f"프레임 인코딩 중... (0/{len(needed)})", 0, len(needed)))
         for i, frame in _iter_frames(im, max(needed) + 1):
             check_cancel()
             if i not in needed:
@@ -353,8 +374,8 @@ def _convert(input_path, output_path, target_path, width, colors, fps, embed_for
                 asset_ids[digest] = asset.id
             src_asset[i] = asset_ids[digest]
             done = len(src_asset)
-            if done % 10 == 0 or done == len(needed):
-                report(f"2/3: 프레임 인코딩 중... ({done}/{len(needed)})")
+            if done % max(1, len(needed) // 20) == 0 or done == len(needed):
+                report(Progress(2, f"프레임 인코딩 중... ({done}/{len(needed)})", done, len(needed)))
 
     # 레이어는 시간순으로 둔다(시간 구간이 겹치지 않으므로 순서는 화면에 영향 없음).
     for idx, (src, start, end) in enumerate(segments):
@@ -367,7 +388,7 @@ def _convert(input_path, output_path, target_path, width, colors, fps, embed_for
         animation.layers.append(layer)
 
     check_cancel()
-    report("3/3: JSON 저장 중...")
+    report(Progress(3, "JSON 저장 중..."))
     fd, tmp_path = tempfile.mkstemp(suffix=".json.tmp", dir=os.path.dirname(target_path))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fp:

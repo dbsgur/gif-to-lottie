@@ -535,3 +535,15 @@ def test_lossy_palette_not_wasted_on_transparent_area(tmp_path):
     out = frame_at(load(tmp_path / "sp.json"), 0)
     visible = {out.getpixel((x, y))[:3] for y in range(80, 120) for x in range(80, 120)}
     assert len(visible) == 3  # 4색 = 투명 1 + 그림 3
+
+
+def test_progress_messages_are_strings_with_fraction(tmp_path):
+    from gif2lottie import Progress
+    msgs = []
+    convert_gif_to_lottie(str(make_gif(tmp_path / "pg.gif", n=40)), str(tmp_path / "pg.json"),
+                          progress=msgs.append)
+    assert all(isinstance(m, Progress) and isinstance(m, str) for m in msgs)
+    fractions = [m.fraction for m in msgs]
+    assert fractions == sorted(fractions) and 0 <= fractions[0] and fractions[-1] <= 1
+    assert [m.stage for m in msgs][0] == 1 and msgs[-1].stage == 3
+    assert str(Progress(2, "x", 3, 6)) == "2/3: x"
