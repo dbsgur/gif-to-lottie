@@ -1,6 +1,6 @@
 # GIF to Lottie 변환기
 
-GIF 애니메이션을 Lottie(JSON) 파일로 변환합니다. 명령줄(CLI)과 macOS GUI 앱을 제공합니다.
+GIF 애니메이션을 Lottie(JSON) 파일로 변환합니다. 명령줄(CLI)과 GUI 앱(PySide6, macOS .app 빌드 지원)을 제공합니다.
 
 - 결과 JSON 파일 하나로 재생됩니다(외부 이미지 파일 참조 없음).
 - 옵션 없이 변환하면 원본과 **픽셀 단위로 동일**하고, 재생 속도도 같습니다.
@@ -44,8 +44,10 @@ Python 3이 필요합니다(3.13에서 테스트).
 ```bash
 python3 -m venv venv
 source venv/bin/activate
-pip install -r requirements.txt   # lottie, pillow
+pip install -r requirements.txt   # lottie, pillow, PySide6-Essentials
 ```
+
+CLI만 쓸 거라면 `pip install lottie pillow`만으로 충분합니다(PySide6는 GUI 전용).
 
 ## CLI
 
@@ -90,26 +92,32 @@ Lottie JSON: 119,780 bytes
 ## GUI
 
 ```bash
-python gui_converter.py
+python gui_converter.py            # 또는 python gui_converter.py animation.gif
 ```
 
-![GUI 실행 화면: 옵션 입력, 변환 진행, 완료](docs/images/gui.png)
+![GUI 실행 화면: 파일 선택과 옵션, 변환 진행, 완료](docs/images/gui.png)
 
-<sub>왼쪽부터 옵션 입력 → 변환 진행(2000x2000 GIF) → 완료 대화상자. macOS에서 실제 실행 화면을 캡처했습니다.</sub>
+<sub>왼쪽부터 GIF 선택·옵션 입력 → 변환 진행 → 완료. macOS에서 실제 실행 화면을 캡처했습니다.</sub>
 
-1. **GIF 파일 선택**으로 파일을 고릅니다.
-2. 필요하면 가로 크기, 색상 수, FPS, 이미지 형식을 입력합니다(비워두면 원본 그대로).
-3. **변환 시작**을 누르면 입력 파일과 같은 폴더에 `파일명.json`이 생성됩니다.
+1. GIF 파일을 창에 **끌어다 놓거나** 점선 영역을 클릭해 고릅니다. 미리보기가 재생되고 크기·프레임 수·용량이 표시됩니다.
+2. 필요하면 옵션을 조절합니다. 기본값(`원본 크기`, `원본 색상`, `원본 속도`)은 옵션을 쓰지 않는다는 뜻입니다.
+3. 저장 위치는 입력 파일 옆 `파일명.json`이 기본이며 **변경…**으로 바꿀 수 있습니다.
+4. **변환 시작**을 누르면 진행률이 표시되고, 끝나면 결과 요약과 **Finder에서 보기** 버튼이 나타납니다.
 
+- 변환 중에는 **취소** 버튼으로 멈출 수 있습니다. 임시 파일은 남지 않습니다.
 - 같은 이름의 파일이 있으면 덮어쓸지 묻습니다.
-- 변환 중에 창을 닫으면 취소할지 묻고, 취소하면 임시 파일을 정리한 뒤 종료합니다.
+- 변환 중에 창을 닫으면 취소할지 묻고, 취소가 끝난 뒤 창이 닫힙니다.
+- 변환은 별도 스레드(QThread)에서 실행되어 변환 중에도 창이 멈추지 않습니다.
 
 ### macOS 앱(.app) 빌드
 
 ```bash
 pip install py2app
-python setup.py py2app     # → dist/GIF to Lottie.app
+python setup.py py2app     # → dist/GIF to Lottie.app (약 130MB)
 ```
+
+py2app은 PySide6를 통째로 복사하므로(약 390MB), `setup.py`가 빌드 직후 앱이 쓰는 Qt 모듈
+(QtCore, QtGui, QtWidgets)과 그 의존 라이브러리만 남기고 정리합니다.
 
 ## 안전장치
 
@@ -132,8 +140,8 @@ python setup.py py2app     # → dist/GIF to Lottie.app
 | --- | --- |
 | `gif2lottie.py` | 변환 핵심 로직 (CLI와 GUI가 공유) |
 | `convert.py` | CLI |
-| `gui_converter.py` | Tkinter GUI |
-| `setup.py` | py2app 빌드 설정 |
+| `gui_converter.py` | GUI (PySide6) |
+| `setup.py` | py2app 빌드 설정 (+ 불필요한 Qt 모듈 정리) |
 | `tests/` | pytest 테스트 (변환, CLI, GUI) |
 | `test.gif` | 테스트용 샘플 GIF |
 | `docs/images/` | README 이미지 |
@@ -145,4 +153,5 @@ pip install pytest
 python -m pytest
 ```
 
-GUI 테스트는 실제 Tk 창을 띄우므로 디스플레이가 있는 환경에서 실행됩니다(없으면 건너뜀).
+GUI 테스트는 Qt의 `offscreen` 플랫폼으로 실행되어 화면이 없는 환경(CI 등)에서도 돌아갑니다.
+대화상자는 테스트용 함수로 대체해, 파일 선택·드래그 앤 드롭·변환·취소·창 닫기 흐름을 검증합니다.
