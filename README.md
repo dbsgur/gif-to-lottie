@@ -1,6 +1,11 @@
-# GIF to Lottie 변환기
+<p align="center">
+  <img src="assets/icon.png" width="128" alt="GIF to Lottie 앱 아이콘">
+</p>
 
-GIF 애니메이션을 Lottie(JSON) 파일로 변환합니다. 명령줄(CLI)과 GUI 앱(PySide6, macOS .app 빌드 지원)을 제공합니다.
+<h1 align="center">GIF to Lottie 변환기</h1>
+
+<p align="center">GIF 애니메이션을 Lottie(JSON) 파일로 변환합니다.<br>
+명령줄(CLI)과 GUI 앱(PySide6, macOS .app 빌드 지원)을 제공합니다.</p>
 
 - 결과 JSON 파일 하나로 재생됩니다(외부 이미지 파일 참조 없음).
 - 옵션 없이 변환하면 원본과 **픽셀 단위로 동일**하고, 재생 속도도 같습니다.
@@ -119,6 +124,15 @@ python setup.py py2app     # → dist/GIF to Lottie.app (약 130MB)
 py2app은 PySide6를 통째로 복사하므로(약 390MB), `setup.py`가 빌드 직후 앱이 쓰는 Qt 모듈
 (QtCore, QtGui, QtWidgets)과 그 의존 라이브러리만 남기고 정리합니다.
 
+앱 아이콘은 `assets/icon.icns`가 쓰입니다. 원본은 `assets/icon.svg`이며, 수정했다면 아래처럼
+다시 만들 수 있습니다(SVG를 크기별 PNG로 내보낸 뒤 macOS 기본 도구 `iconutil` 사용).
+
+```bash
+mkdir AppIcon.iconset
+# AppIcon.iconset/에 icon_16x16.png, icon_16x16@2x.png, ..., icon_512x512@2x.png(1024px) 저장 후
+iconutil -c icns AppIcon.iconset -o assets/icon.icns
+```
+
 ## 안전장치
 
 - 결과는 임시 파일에 쓴 뒤 교체하므로, 실패하거나 취소해도 기존 출력 파일이 손상되지 않습니다.
@@ -144,6 +158,7 @@ py2app은 PySide6를 통째로 복사하므로(약 390MB), `setup.py`가 빌드 
 | `setup.py` | py2app 빌드 설정 (+ 불필요한 Qt 모듈 정리) |
 | `tests/` | pytest 테스트 (변환, CLI, GUI) |
 | `test.gif` | 테스트용 샘플 GIF |
+| `assets/` | 앱 아이콘 (`icon.svg` 원본, `icon.icns` macOS 앱용, `icon.png` 창/Dock용) |
 | `docs/images/` | README 이미지 |
 
 ## 테스트

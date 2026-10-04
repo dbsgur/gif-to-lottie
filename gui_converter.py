@@ -12,7 +12,7 @@ import sys
 import threading
 
 from PySide6.QtCore import QObject, QSize, Qt, QThread, Signal
-from PySide6.QtGui import QImageReader, QMovie
+from PySide6.QtGui import QIcon, QImageReader, QMovie
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel,
     QMainWindow, QMessageBox, QProgressBar, QPushButton, QSizePolicy, QSpinBox, QVBoxLayout,
@@ -27,6 +27,8 @@ from gif2lottie import (
 APP_NAME = "GIF to Lottie"
 APP_VERSION = "0.5"
 PREVIEW_SIZE = QSize(220, 180)
+# 개발 환경에선 레포의 assets/, py2app 번들에선 Contents/Resources/assets/ (메인 스크립트 옆)
+ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "icon.png")
 
 FORMATS = [("PNG · 호환성 최고", "png"), ("WebP · 더 작은 용량", "webp")]
 
@@ -509,6 +511,8 @@ class MainWindow(QMainWindow):
 def main():
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
+    if os.path.exists(ICON_PATH):
+        app.setWindowIcon(QIcon(ICON_PATH))  # 개발 실행 시 Dock 아이콘 (.app은 icns 사용)
     window = MainWindow()
     window.show()
     if len(sys.argv) > 1 and is_gif_path(sys.argv[1]):

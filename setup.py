@@ -18,6 +18,7 @@ except ImportError:  # py2app 없이 setup.py를 읽는 경우(예: 테스트 �
     _py2app = None
 
 APP = ['gui_converter.py']
+DATA_FILES = [('assets', ['assets/icon.png'])]  # 실행 중 창/Dock 아이콘용
 QT_MODULES = {"QtCore", "QtGui", "QtWidgets"}  # 앱이 import하는 PySide6 모듈
 QT_PLUGINS = {  # 플러그인 폴더 → 남길 파일 (None이면 전부)
     "platforms": {"libqcocoa.dylib"},
@@ -29,7 +30,7 @@ OPTIONS = {
     'packages': ['lottie', 'PIL', 'PySide6', 'shiboken6'],
     'includes': ['gif2lottie'],
     'excludes': ['tkinter'],
-    # 'iconfile': 'icon.icns',
+    'iconfile': 'assets/icon.icns',
     'plist': {
         'CFBundleName': 'GIF to Lottie',
         'CFBundleDisplayName': 'GIF to Lottie',
@@ -132,6 +133,7 @@ def _du(path):
 
 setup(
     app=APP,
+    data_files=DATA_FILES,
     options={'py2app': OPTIONS},
     setup_requires=['py2app'],
     cmdclass=cmdclass,

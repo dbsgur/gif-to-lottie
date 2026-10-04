@@ -326,3 +326,11 @@ def test_long_output_path_is_elided(win, tmp_path):
     assert label.fullText().endswith("clip.json")
     assert "…" in label.text() and label.text().endswith("clip.json")  # 파일명은 보이게
     assert label.toolTip() == str(deep / "clip.json")
+
+
+def test_app_icon_assets_exist():
+    from PySide6.QtGui import QIcon
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    assert os.path.exists(gui_converter.ICON_PATH)
+    assert not QIcon(gui_converter.ICON_PATH).isNull()
+    assert os.path.exists(os.path.join(root, "assets", "icon.icns"))  # setup.py iconfile
