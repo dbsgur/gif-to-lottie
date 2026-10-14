@@ -50,11 +50,15 @@ def source_frames(path):
 
 
 def frame_at(data, k):
-    """lottie 프레임 k에 보이는 레이어 → 에셋 이미지"""
+    """lottie 프레임 k의 화면: 보이는 레이어를 아래(목록 뒤쪽)부터 위치에 맞춰 덧그린다."""
     visible = [l for l in data["layers"] if l["ip"] <= k < l["op"]]
-    assert len(visible) == 1, f"frame {k}: {len(visible)} layers visible"
-    asset = next(a for a in data["assets"] if a["id"] == visible[0]["refId"])
-    return decode_asset(asset)
+    assert visible, f"frame {k}: 보이는 레이어가 없음"
+    canvas = Image.new("RGBA", (data["w"], data["h"]), (0, 0, 0, 0))
+    for layer in reversed(visible):
+        asset = next(a for a in data["assets"] if a["id"] == layer["refId"])
+        x, y = layer["ks"]["p"]["k"][:2]
+        canvas.alpha_composite(decode_asset(asset), dest=(int(x), int(y)))
+    return canvas
 
 
 def expected_at(src, fr, k):
@@ -75,15 +79,22 @@ def same_pixels(a, b):
 
 
 def assert_valid_timeline(data):
+    """모든 프레임에서 맨 아래 레이어가 화면 전체를 덮는 키프레임이고, 레이어가 빈틈없이 이어진다."""
     assert data["ip"] == 0 and data["op"] >= 1
-    layers = sorted(data["layers"], key=lambda l: l["ip"])
-    assert layers[0]["ip"] == 0
-    assert layers[-1]["op"] == data["op"]
-    for a, b in zip(layers, layers[1:]):
-        assert a["op"] == b["ip"], "레이어 사이에 빈 구간/겹침이 있으면 안 된다"
-    ids = {a["id"] for a in data["assets"]}
-    for l in layers:
-        assert l["ty"] == 2 and l["refId"] in ids
+    ids = {a["id"]: a for a in data["assets"]}
+    for l in data["layers"]:
+        assert l["ty"] == 2 and l["refId"] in ids and 0 <= l["ip"] < l["op"] <= data["op"]
+    for k in range(int(data["op"])):
+        visible = [l for l in data["layers"] if l["ip"] <= k < l["op"]]
+        assert visible, f"frame {k}: 빈 구간"
+        bottom = visible[-1]
+        asset = ids[bottom["refId"]]
+        assert bottom["ks"]["p"]["k"][:2] == [0, 0] and (asset["w"], asset["h"]) == (data["w"], data["h"])
+        keys = [l for l in visible if (ids[l["refId"]]["w"], ids[l["refId"]]["h"]) == (data["w"], data["h"])
+                and l["ks"]["p"]["k"][:2] == [0, 0] and l["nm"].endswith("key")]
+        assert len(keys) == 1, f"frame {k}: 키프레임이 정확히 하나 보여야 한다"
+        starts = [l["ip"] for l in visible]
+        assert starts == sorted(starts, reverse=True), "나중에 시작한 레이어가 위(목록 앞)에 있어야 한다"
     for a in data["assets"]:
         assert a["p"].startswith("data:image/"), "외부 파일 참조 없이 임베드되어야 한다"
         assert a.get("e") == 1
@@ -132,12 +143,17 @@ def test_transparency_preserved(tmp_path):
 
 def test_variable_durations(tmp_path):
     gif = make_gif(tmp_path / "v.gif", n=3, durations=[500, 100, 250])
-    res = convert_gif_to_lottie(str(gif), str(tmp_path / "v.json"))
+    res = convert_gif_to_lottie(str(gif), str(tmp_path / "v.json"), delta=False)
     data = load(tmp_path / "v.json")
     assert res.duration_ms == 850
     layers = sorted(data["layers"], key=lambda l: l["ip"])
     spans = [(l["op"] - l["ip"]) / data["fr"] for l in layers]
     assert spans == pytest.approx([0.5, 0.1, 0.25], abs=1 / data["fr"])
+    # 델타 모드에서도 각 시각에 보이는 화면은 같아야 한다
+    convert_gif_to_lottie(str(gif), str(tmp_path / "vd.json"))
+    delta = load(tmp_path / "vd.json")
+    for k in range(int(data["op"])):
+        assert same_pixels(frame_at(delta, k), frame_at(data, k)), k
 
 
 def test_zero_delay_treated_as_100ms(tmp_path):
@@ -161,8 +177,9 @@ def test_width_resize_keeps_aspect(tmp_path):
     data = load(tmp_path / "w.json")
     assert (data["w"], data["h"]) == (20, 15) == (res.width, res.height)
     assert frame_at(data, 0).size == (20, 15)
-    for a in data["assets"]:
-        assert (a["w"], a["h"]) == (20, 15)
+    for a in data["assets"]:  # 키프레임은 전체 크기, 델타는 그보다 작다
+        assert a["w"] <= 20 and a["h"] <= 15
+    assert (data["assets"][0]["w"], data["assets"][0]["h"]) == (20, 15)
 
 
 def test_colors_option_limits_palette(tmp_path):
@@ -438,12 +455,13 @@ def test_cancel_during_save_removes_temp(tmp_path, monkeypatch):
     import gif2lottie
     from gif2lottie import ConversionCancelled
     ev = threading.Event()
-    real_export = gif2lottie.export_lottie
+    real_serialize = gif2lottie._serialize
 
-    def export_then_cancel(anim, fp):
-        real_export(anim, fp)
+    def serialize_then_cancel(*args):
+        data = real_serialize(*args)
         ev.set()  # 저장 도중 창을 닫은 상황
-    monkeypatch.setattr(gif2lottie, "export_lottie", export_then_cancel)
+        return data
+    monkeypatch.setattr(gif2lottie, "_serialize", serialize_then_cancel)
     gif = make_gif(tmp_path / "c2.gif")
     with pytest.raises(ConversionCancelled):
         convert_gif_to_lottie(str(gif), str(tmp_path / "c2.json"), cancel_event=ev)
@@ -474,7 +492,7 @@ def test_huge_gif_rejected_before_decoding(tmp_path, monkeypatch):
     gif = tmp_path / "huge.gif"
     Image.new("P", (5000, 10)).save(gif)
     called = []
-    monkeypatch.setattr(gif2lottie, "_read_durations", lambda *a, **k: called.append(1))
+    monkeypatch.setattr(gif2lottie, "_parse_frames", lambda *a, **k: called.append(1))
     with pytest.raises(ConversionError, match="너무 큽니다"):
         convert_gif_to_lottie(str(gif), str(tmp_path / "huge.json"))
     assert not called, "프레임 디코딩 전에 거부해야 한다"
@@ -485,15 +503,19 @@ def test_cancel_during_frame_reading(tmp_path, monkeypatch):
     import gif2lottie
     from gif2lottie import ConversionCancelled
     ev = threading.Event()
-    real = gif2lottie._frame_ms
+    real = gif2lottie._decode_frame
+    decoded = []
 
-    def frame_ms_then_cancel(frame):
-        ev.set()
-        return real(frame)
-    monkeypatch.setattr(gif2lottie, "_frame_ms", frame_ms_then_cancel)
+    def decode_then_cancel(*args):
+        decoded.append(1)
+        ev.set()  # 첫 프레임을 디코딩하는 중에 취소
+        return real(*args)
+    monkeypatch.setattr(gif2lottie, "_decode_frame", decode_then_cancel)
     gif = make_gif(tmp_path / "cr.gif", n=5)
     with pytest.raises(ConversionCancelled):
         convert_gif_to_lottie(str(gif), str(tmp_path / "cr.json"), cancel_event=ev)
+    assert len(decoded) == 1, "다음 프레임으로 넘어가기 전에 멈춰야 한다"
+    assert sorted(os.listdir(tmp_path)) == ["cr.gif"]
 
 
 @pytest.mark.parametrize("suffix", ["", "/"])
@@ -547,3 +569,216 @@ def test_progress_messages_are_strings_with_fraction(tmp_path):
     assert fractions == sorted(fractions) and 0 <= fractions[0] and fractions[-1] <= 1
     assert [m.stage for m in msgs][0] == 1 and msgs[-1].stage == 3
     assert str(Progress(2, "x", 3, 6)) == "2/3: x"
+
+
+# --- 브라우저와 같은 프레임 합성 --------------------------------------------------------
+
+def _lzw_block(im):
+    """P 모드 이미지를 Pillow로 GIF 인코딩해 (색상표, LZW 데이터 블록)만 꺼낸다."""
+    buf = io.BytesIO()
+    im.save(buf, "GIF")
+    d = buf.getvalue()
+    table = d[13:13 + (3 << ((d[10] & 7) + 1))]
+    pos = 13 + len(table)
+    while d[pos] == 0x21:  # 확장 블록 건너뛰기
+        pos += 2
+        while d[pos]:
+            pos += d[pos] + 1
+        pos += 1
+    packed = d[pos + 9]
+    pos += 10
+    if packed & 0x80:
+        n = 3 << ((packed & 7) + 1)
+        table, pos = d[pos:pos + n], pos + n
+    return table, d[pos:-1]
+
+
+def raw_gif(path, screen, frames):
+    """frames: [(x, y, P이미지, disposal, 투명 인덱스 또는 None, delay_cs)] 로 GIF를 직접 만든다."""
+    import struct
+    parts = [b"GIF89a", struct.pack("<HHBBB", screen[0], screen[1], 0, 0, 0)]
+    for x, y, im, disposal, trans, delay in frames:
+        table, lzw = _lzw_block(im)
+        parts.append(struct.pack("<BBBBHBB", 0x21, 0xF9, 4,
+                                 (disposal << 2) | (trans is not None), delay, trans or 0, 0))
+        bits = (len(table) // 3).bit_length() - 1
+        parts.append(struct.pack("<BHHHHB", 0x2C, x, y, im.width, im.height, 0x80 | (bits - 1)))
+        parts += [table, lzw]
+    parts.append(b"\x3b")
+    path.write_bytes(b"".join(parts))
+    return path
+
+
+def solid(size, rgb):
+    im = Image.new("P", size, 0)
+    im.putpalette(list(rgb) + [0, 0, 0])
+    return im
+
+
+def test_disposal_2_clears_to_transparent_like_browsers(tmp_path):
+    # 투명 인덱스가 없는 GIF의 디스포절 2: Pillow는 배경색으로 채우지만 브라우저는 투명하게 지운다
+    gif = raw_gif(tmp_path / "d2.gif", (6, 6), [
+        (0, 0, solid((6, 6), (255, 0, 0)), 2, None, 10),
+        (0, 0, solid((2, 2), (0, 0, 255)), 1, None, 10),
+    ])
+    convert_gif_to_lottie(str(gif), str(tmp_path / "d2.json"))
+    second = frame_at(load(tmp_path / "d2.json"), 1)
+    assert second.getpixel((0, 0)) == (0, 0, 255, 255)
+    assert second.getpixel((5, 5))[3] == 0
+
+
+def test_disposal_3_restores_previous(tmp_path):
+    gif = raw_gif(tmp_path / "d3.gif", (6, 6), [
+        (0, 0, solid((6, 6), (255, 0, 0)), 1, None, 10),
+        (0, 0, solid((3, 3), (0, 255, 0)), 3, None, 10),
+        (3, 3, solid((3, 3), (0, 0, 255)), 1, None, 10),
+    ])
+    convert_gif_to_lottie(str(gif), str(tmp_path / "d3.json"))
+    data = load(tmp_path / "d3.json")
+    assert frame_at(data, 1).getpixel((0, 0)) == (0, 255, 0, 255)
+    third = frame_at(data, 2)
+    assert third.getpixel((0, 0)) == (255, 0, 0, 255)  # 2번째 프레임은 되돌려짐
+    assert third.getpixel((5, 5)) == (0, 0, 255, 255)
+
+
+def test_first_frame_larger_than_screen_expands_canvas(tmp_path):
+    gif = raw_gif(tmp_path / "big.gif", (4, 4), [(2, 0, solid((6, 3), (9, 9, 9)), 0, None, 10)])
+    res = convert_gif_to_lottie(str(gif), str(tmp_path / "big.json"))
+    assert (res.width, res.height) == (8, 4)
+
+
+def test_transparent_index_shows_previous_frame(tmp_path):
+    hole = Image.new("P", (4, 4), 1)
+    hole.putpalette([0, 0, 0, 0, 200, 0])
+    hole.paste(0, (1, 1, 3, 3))  # 가운데는 투명 인덱스 0
+    gif = raw_gif(tmp_path / "t.gif", (4, 4), [
+        (0, 0, solid((4, 4), (255, 0, 0)), 1, None, 10),
+        (0, 0, hole, 1, 0, 10),
+    ])
+    convert_gif_to_lottie(str(gif), str(tmp_path / "t.json"))
+    second = frame_at(load(tmp_path / "t.json"), 1)
+    assert second.getpixel((0, 0)) == (0, 200, 0, 255)
+    assert second.getpixel((1, 1)) == (255, 0, 0, 255)
+
+
+# --- 델타 프레임 ------------------------------------------------------------------
+
+def test_delta_frames_are_smaller_and_identical_on_screen(tmp_path):
+    full = convert_gif_to_lottie(SAMPLE_GIF, str(tmp_path / "full.json"), delta=False)
+    delta = convert_gif_to_lottie(SAMPLE_GIF, str(tmp_path / "delta.json"))
+    assert delta.keyframes < full.keyframes == full.unique_images
+    assert delta.output_size < full.output_size * 0.85
+    a, b = load(tmp_path / "full.json"), load(tmp_path / "delta.json")
+    assert_valid_timeline(b)
+    for k in range(0, int(a["op"]), 7):
+        assert same_pixels(frame_at(a, k), frame_at(b, k)), k
+
+
+def test_delta_falls_back_to_keyframe_when_pixels_become_transparent(tmp_path):
+    gif = make_gif(tmp_path / "tm.gif", n=4, transparent=True)  # 사각형이 움직이며 자리가 투명해짐
+    res = convert_gif_to_lottie(str(gif), str(tmp_path / "tm.json"))
+    data = load(tmp_path / "tm.json")
+    assert res.keyframes == 4
+    src = source_frames(str(gif))
+    for k in range(4):
+        assert same_pixels(frame_at(data, k), src[k][0])
+
+
+def test_delta_chain_is_limited(tmp_path, monkeypatch):
+    import gif2lottie
+    monkeypatch.setattr(gif2lottie, "MAX_CHAIN", 3)
+    gif = make_gif(tmp_path / "ch.gif", n=12)
+    res = convert_gif_to_lottie(str(gif), str(tmp_path / "ch.json"))
+    data = load(tmp_path / "ch.json")
+    assert res.keyframes == 3  # 키프레임 1 + 델타 3이 한 묶음
+    for k in range(int(data["op"])):
+        assert len([l for l in data["layers"] if l["ip"] <= k < l["op"]]) <= 4
+    src = source_frames(str(gif))
+    for k in range(12):
+        assert same_pixels(frame_at(data, k), src[k][0])
+
+
+@pytest.mark.parametrize("kwargs", [dict(colors=8), dict(width=25), dict(fps=5)])
+def test_delta_with_lossy_options_matches_keyframe_output(tmp_path, kwargs):
+    gif = make_gif(tmp_path / "lo.gif", n=8)
+    convert_gif_to_lottie(str(gif), str(tmp_path / "a.json"), delta=False, **kwargs)
+    convert_gif_to_lottie(str(gif), str(tmp_path / "b.json"), **kwargs)
+    a, b = load(tmp_path / "a.json"), load(tmp_path / "b.json")
+    assert_valid_timeline(b)
+    for k in range(int(a["op"])):
+        diff = ImageChops.difference(frame_at(a, k), frame_at(b, k))
+        assert max(e[1] for e in diff.getextrema()) <= 48, k  # 양자화 오차 이내
+
+
+# --- dotLottie --------------------------------------------------------------------
+
+def test_dotlottie_output(tmp_path):
+    import zipfile
+    from gif2lottie import read_lottie
+    gif = make_gif(tmp_path / "z.gif", n=5)
+    res = convert_gif_to_lottie(str(gif), str(tmp_path / "z.lottie"))
+    assert res.container == "lottie" and "dotLottie" in res.summary()
+    with zipfile.ZipFile(tmp_path / "z.lottie") as zf:
+        names = set(zf.namelist())
+        manifest = json.loads(zf.read("manifest.json"))
+        anim = json.loads(zf.read("animations/animation.json"))
+        for asset in anim["assets"]:
+            assert asset["e"] == 0 and asset["u"] == "/images/"
+            assert "images/" + asset["p"] in names
+            assert zf.read("images/" + asset["p"])[:4] == b"\x89PNG"
+    assert manifest["animations"][0]["id"] == "animation"
+    # JSON 출력과 화면이 같다
+    convert_gif_to_lottie(str(gif), str(tmp_path / "z.json"))
+    a, b = load(tmp_path / "z.json"), read_lottie(str(tmp_path / "z.lottie"))
+    for k in range(int(a["op"])):
+        assert same_pixels(frame_at(a, k), frame_at(b, k))
+    assert res.output_size < os.path.getsize(tmp_path / "z.json")
+
+
+def test_container_option_and_default_path(tmp_path):
+    from gif2lottie import default_output_path
+    assert default_output_path("/a/x.gif", "lottie") == "/a/x.lottie"
+    gif = make_gif(tmp_path / "c.gif")
+    res = convert_gif_to_lottie(str(gif), container="lottie")
+    assert res.output_path == str(tmp_path / "c.lottie") and res.container == "lottie"
+    with pytest.raises(ConversionError):
+        convert_gif_to_lottie(str(gif), container="zip")
+
+
+def test_cli_dotlottie(tmp_path):
+    import zipfile
+    gif = make_gif(tmp_path / "cz.gif")
+    assert convert.main([str(gif), "-o", str(tmp_path / "cz.lottie"), "-q"]) == 0
+    assert zipfile.is_zipfile(tmp_path / "cz.lottie")
+
+
+# --- 용량 추정 ---------------------------------------------------------------------
+
+@pytest.mark.parametrize("container", ["json", "lottie"])
+def test_estimate_exact_for_small_gif(tmp_path, container):
+    from gif2lottie import estimate_output_size
+    gif = make_gif(tmp_path / "e.gif", n=6)
+    est = estimate_output_size(str(gif), container=container, colors=16)
+    res = convert_gif_to_lottie(str(gif), str(tmp_path / f"e.{container}"), colors=16)
+    assert est.exact and est.size == res.output_size and est.input_size == res.input_size
+
+
+@pytest.mark.parametrize("kwargs", [dict(), dict(container="lottie", embed_format="webp"),
+                                    dict(delta=False), dict(colors=32, width=100)])
+def test_estimate_close_for_sampled_gif(tmp_path, kwargs):
+    from gif2lottie import estimate_output_size
+    est = estimate_output_size(SAMPLE_GIF, max_pixels=185 * 256 * 10, **kwargs)
+    out = tmp_path / ("s." + kwargs.get("container", "json"))
+    opts = {k: v for k, v in kwargs.items() if k != "container"}
+    res = convert_gif_to_lottie(SAMPLE_GIF, str(out), **opts)
+    assert not est.exact
+    assert 0.75 < est.size / res.output_size < 1.33, (est.size, res.output_size)
+
+
+def test_estimate_can_be_cancelled(tmp_path):
+    import threading
+    from gif2lottie import ConversionCancelled, estimate_output_size
+    ev = threading.Event()
+    ev.set()
+    with pytest.raises(ConversionCancelled):
+        estimate_output_size(SAMPLE_GIF, cancel_event=ev)
