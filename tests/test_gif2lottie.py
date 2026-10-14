@@ -782,3 +782,105 @@ def test_estimate_can_be_cancelled(tmp_path):
     ev.set()
     with pytest.raises(ConversionCancelled):
         estimate_output_size(SAMPLE_GIF, cancel_event=ev)
+
+
+# --- CLI 일괄 변환 / 미리보기 --------------------------------------------------------
+
+def test_cli_batch_files_and_folder(tmp_path, capsys):
+    src = tmp_path / "src"
+    src.mkdir()
+    make_gif(src / "a.gif")
+    make_gif(src / "b.GIF")
+    (src / "notes.txt").write_text("x")
+    single = make_gif(tmp_path / "c.gif")
+    out = tmp_path / "out"
+    out.mkdir()
+    assert convert.main([str(src), str(single), "-o", str(out), "--dotlottie", "-q"]) == 0
+    assert sorted(os.listdir(out)) == ["a.lottie", "b.lottie", "c.lottie"]
+    assert "3개 중 3개 성공" in capsys.readouterr().out
+
+
+def test_cli_batch_default_outputs_next_to_inputs(tmp_path):
+    a, b = make_gif(tmp_path / "a.gif"), make_gif(tmp_path / "b.gif")
+    assert convert.main([str(a), str(b), str(a), "-q"]) == 0  # 중복 지정은 한 번만
+    assert sorted(os.listdir(tmp_path)) == ["a.gif", "a.json", "b.gif", "b.json"]
+
+
+def test_cli_batch_continues_after_failure(tmp_path, capsys):
+    good = make_gif(tmp_path / "good.gif")
+    bad = tmp_path / "bad.gif"
+    bad.write_bytes(b"nope")
+    assert convert.main([str(bad), str(good), "-q"]) == 1
+    assert (tmp_path / "good.json").exists()
+    captured = capsys.readouterr()
+    assert "2개 중 1개 성공, 1개 실패" in captured.out and "오류" in captured.err
+
+
+def test_cli_batch_requires_output_folder(tmp_path, capsys):
+    a, b = make_gif(tmp_path / "a.gif"), make_gif(tmp_path / "b.gif")
+    assert convert.main([str(a), str(b), "-o", str(tmp_path / "x.json")]) == 1
+    assert "폴더" in capsys.readouterr().err
+
+
+def test_cli_batch_name_collision_rejected(tmp_path, capsys):
+    (tmp_path / "d1").mkdir()
+    (tmp_path / "d2").mkdir()
+    a, b = make_gif(tmp_path / "d1" / "x.gif"), make_gif(tmp_path / "d2" / "x.gif")
+    out = tmp_path / "out"
+    out.mkdir()
+    assert convert.main([str(a), str(b), "-o", str(out)]) == 1
+    assert "겹칩니다" in capsys.readouterr().err and not os.listdir(out)
+
+
+def test_cli_single_input_into_folder(tmp_path):
+    gif = make_gif(tmp_path / "s.gif")
+    out = tmp_path / "out"
+    out.mkdir()
+    assert convert.main([str(gif), "-o", str(out), "-q"]) == 0
+    assert os.listdir(out) == ["s.json"]
+
+
+def test_cli_empty_folder(tmp_path, capsys):
+    (tmp_path / "empty").mkdir()
+    assert convert.main([str(tmp_path / "empty")]) == 1
+    assert "GIF 파일이 없습니다" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("name", ["p.json", "p.lottie"])
+def test_preview_html(tmp_path, name):
+    import preview
+    gif = make_gif(tmp_path / "p.gif")
+    out = tmp_path / name
+    convert_gif_to_lottie(str(gif), str(out))
+    page = preview.build_preview_html(str(out), str(gif))
+    assert "lottie.loadAnimation" in page and "p.gif" in page and page.count("</script>") == 3
+    start = page.index('type="application/json">') + len('type="application/json">')
+    data = json.loads(page[start:page.index("</script>", start)])
+    assert data["assets"][0]["p"].startswith("data:image/png;base64,")
+    assert same_pixels(frame_at(data, 1), frame_at(load(out) if name.endswith("json") else data, 1))
+
+
+def test_cli_preview_opens_browser(tmp_path, monkeypatch):
+    import preview
+    opened = []
+    monkeypatch.setattr(preview, "PREVIEW_DIR", str(tmp_path / "pv"))
+    monkeypatch.setattr(preview.webbrowser, "open", opened.append)
+    gif = make_gif(tmp_path / "w.gif")
+    assert convert.main([str(gif), "--preview", "-q"]) == 0
+    assert len(opened) == 1 and opened[0].startswith("file://")
+    html_files = os.listdir(tmp_path / "pv")
+    assert len(html_files) == 1 and html_files[0].startswith("w-")
+
+
+def test_preview_player_found_in_app_bundle_resources(tmp_path, monkeypatch):
+    # .app 번들에서는 preview 모듈이 zip 안에 있어 __file__ 옆에 assets/가 없다
+    import preview
+    zipped = tmp_path / "python313.zip"
+    zipped.mkdir()
+    resources = tmp_path / "Resources"
+    (resources / "assets" / "vendor").mkdir(parents=True)
+    (resources / "assets" / "vendor" / "lottie_light.min.js").write_text("// player")
+    monkeypatch.setattr(preview, "__file__", str(zipped / "preview.pyc"))
+    monkeypatch.setenv("RESOURCEPATH", str(resources))
+    assert preview._find_player() == str(resources / "assets" / "vendor" / "lottie_light.min.js")
+

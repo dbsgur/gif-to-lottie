@@ -12,3 +12,4 @@ __pycache__/
 *.json
 !tests/**/*.json
 hyper_need_sleep.gif
+*.lottie
