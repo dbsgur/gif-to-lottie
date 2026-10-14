@@ -23,10 +23,15 @@ def qapp():
     return QApplication.instance() or QApplication([])
 
 
+def make_settings(path):
+    from PySide6.QtCore import QSettings
+    return QSettings(str(path), QSettings.IniFormat)  # 사용자 실제 설정과 분리
+
+
 @pytest.fixture
-def win(qapp):
-    calls = {"error": [], "overwrite": [], "quit": [], "reveal": []}
-    answers = {"overwrite": True, "quit": True, "input": None, "output": None}
+def win(qapp, tmp_path):
+    calls = {"error": [], "overwrite": [], "quit": [], "reveal": [], "preview": []}
+    answers = {"overwrite": True, "quit": True, "input": None, "output": None, "output_dir": None}
 
     def record(key, value):
         def f(*args):
@@ -40,8 +45,10 @@ def win(qapp):
         show_error=record("error", None),
         pick_input=lambda: answers["input"],
         pick_output=lambda suggested: answers["output"],
+        pick_output_dir=lambda suggested: answers["output_dir"],
         reveal=record("reveal", None),
-    ))
+        open_preview=record("preview", None),
+    ), settings=make_settings(tmp_path / "settings.ini"))
     w.calls, w.answers = calls, answers
     w.show()
     yield w
@@ -74,7 +81,8 @@ def test_initial_state(win):
     assert not win.convert_button.isEnabled()
     assert not win.output_button.isEnabled()
     assert win.cancel_button.isHidden() and win.result_panel.isHidden()
-    assert win.options() == dict(width=None, colors=None, fps=None, embed_format="png")
+    assert win.options() == dict(width=None, colors=None, fps=None, embed_format="png",
+                                 container="json", delta=True)
     assert win.width_spin.text() == "원본 크기"  # 최솟값 = 옵션 안 씀
 
 
@@ -103,7 +111,8 @@ def test_successful_conversion_with_options(win, tmp_path):
     win.colors_spin.setValue(16)
     win.fps_spin.setValue(10)
     win.format_combo.setCurrentIndex(1)
-    assert win.options() == dict(width=20, colors=16, fps=10, embed_format="webp")
+    assert win.options() == dict(width=20, colors=16, fps=10, embed_format="webp",
+                                 container="json", delta=True)
     win.start_conversion()
     assert win.is_busy()
     assert not win.convert_button.isEnabled() and not win.drop_zone.isEnabled()
@@ -334,3 +343,215 @@ def test_app_icon_assets_exist():
     assert os.path.exists(gui_converter.ICON_PATH)
     assert not QIcon(gui_converter.ICON_PATH).isNull()
     assert os.path.exists(os.path.join(root, "assets", "icon.icns"))  # setup.py iconfile
+
+
+# --- 여러 파일 / 폴더 ----------------------------------------------------------------
+
+def test_drop_folder_and_files_converts_all(win, tmp_path):
+    folder = tmp_path / "gifs"
+    folder.mkdir()
+    a, b = make_gif(folder / "a.gif"), make_gif(folder / "b.gif", n=6)
+    (folder / "readme.txt").write_text("x")
+    c = make_gif(tmp_path / "c.gif")
+    drop(win, [folder, c, a])  # 폴더 + 파일, a는 중복
+    assert win.inputs == [str(a), str(b), str(c)]
+    assert win.drop_zone.name.text() == "a.gif 외 2개" and "GIF 3개" in win.drop_zone.info.text()
+    assert win.output_caption.text() == "저장 폴더" and win.output_label.fullText() == "각 GIF와 같은 폴더"
+    assert win.convert_button.text() == "3개 변환"
+    seen = []
+    win.start_conversion()
+    win.worker.progress.connect(lambda m, f: seen.append((m, f)))
+    wait_until(lambda: not win.is_busy())
+    assert (folder / "a.json").exists() and (folder / "b.json").exists() and (tmp_path / "c.json").exists()
+    assert "3개 중 3개 변환 완료" in win.result_title.text() and "합계" in win.result_body.text()
+    assert any(m.startswith("[2/3] b.gif") for m, _ in seen)
+    fractions = [f for _, f in seen]
+    assert fractions == sorted(fractions)
+    win.preview_button.click()
+    assert win.calls["preview"] == [(str(folder / "a.json"), str(a))]
+
+
+def test_batch_output_folder_and_dotlottie(win, tmp_path):
+    a, b = make_gif(tmp_path / "a.gif"), make_gif(tmp_path / "b.gif")
+    out = tmp_path / "out"
+    out.mkdir()
+    win.set_inputs([str(a), str(b)])
+    win.container_combo.setCurrentIndex(1)
+    win.answers["output_dir"] = str(out)
+    win.output_button.click()
+    assert win.output_dir == str(out)
+    run_to_end(win)
+    assert sorted(os.listdir(out)) == ["a.lottie", "b.lottie"]
+
+
+def test_batch_reports_failures_without_stopping(win, tmp_path):
+    bad = tmp_path / "bad.gif"
+    bad.write_bytes(b"garbage")
+    good = make_gif(tmp_path / "good.gif")
+    win.set_inputs([str(bad), str(good)])
+    run_to_end(win)
+    assert (tmp_path / "good.json").exists()
+    assert "2개 중 1개" in win.result_title.text() and "✗ bad.gif" in win.result_body.text()
+    assert win.status_label.text() == "완료 (실패 1개)"
+    assert not win.calls["error"]  # 여러 개일 때는 오류마다 대화상자를 띄우지 않는다
+
+
+def test_batch_name_collision_blocked(win, tmp_path):
+    (tmp_path / "d1").mkdir()
+    (tmp_path / "d2").mkdir()
+    a, b = make_gif(tmp_path / "d1" / "x.gif"), make_gif(tmp_path / "d2" / "x.gif")
+    win.set_inputs([str(a), str(b)])
+    win.answers["output_dir"] = str(tmp_path)
+    win.output_button.click()
+    win.start_conversion()
+    assert not win.is_busy() and win.calls["error"][0][0] == "출력 이름 충돌"
+
+
+def test_batch_overwrite_asks_once(win, tmp_path):
+    a, b = make_gif(tmp_path / "a.gif"), make_gif(tmp_path / "b.gif")
+    (tmp_path / "a.json").write_text("old")
+    (tmp_path / "b.json").write_text("old")
+    win.answers["overwrite"] = False
+    win.set_inputs([str(a), str(b)])
+    win.start_conversion()
+    assert len(win.calls["overwrite"]) == 1 and isinstance(win.calls["overwrite"][0][0], list)
+    assert (tmp_path / "a.json").read_text() == "old"
+
+
+def test_batch_cancel_keeps_finished_files(win, tmp_path, monkeypatch):
+    real = gui_converter.convert_gif_to_lottie
+    names = []
+
+    def convert_then_cancel(src, dst, cancel_event=None, **kw):
+        names.append(os.path.basename(src))
+        if len(names) == 2:
+            cancel_event.set()  # 두 번째 파일 도중 취소
+        return real(src, dst, cancel_event=cancel_event, **kw)
+    monkeypatch.setattr(gui_converter, "convert_gif_to_lottie", convert_then_cancel)
+    gifs = [make_gif(tmp_path / f"{n}.gif") for n in "abc"]
+    win.set_inputs([str(g) for g in gifs])
+    run_to_end(win)
+    assert win.status_label.text() == "취소됨 (1개는 변환 완료)"
+    assert (tmp_path / "a.json").exists() and not (tmp_path / "b.json").exists()
+    assert names == ["a.gif", "b.gif"]
+
+
+# --- 저장 형식 / 미리보기 -----------------------------------------------------------
+
+def test_container_switch_changes_extension(win, tmp_path):
+    import zipfile
+    gif = make_gif(tmp_path / "k.gif")
+    win.set_input(str(gif))
+    win.container_combo.setCurrentIndex(1)
+    assert win.output_path == str(tmp_path / "k.lottie")
+    win.answers["output"] = str(tmp_path / "named")
+    win.output_button.click()
+    assert win.output_path == str(tmp_path / "named.lottie")
+    run_to_end(win)
+    assert zipfile.is_zipfile(tmp_path / "named.lottie")
+    assert "named.lottie" in win.result_title.text()
+    win.container_combo.setCurrentIndex(0)
+    assert win.output_path == str(tmp_path / "named.json")
+
+
+def test_preview_button(win, tmp_path):
+    gif = make_gif(tmp_path / "pv.gif")
+    win.set_input(str(gif))
+    run_to_end(win)
+    assert win.preview_button.isVisible()
+    win.preview_button.click()
+    assert win.calls["preview"] == [(str(tmp_path / "pv.json"), str(gif))]
+
+
+def test_preview_error_is_reported(win, tmp_path):
+    def boom(*a):
+        raise OSError("gone")
+    win.open_preview = boom
+    win.set_input(str(make_gif(tmp_path / "pe.gif")))
+    run_to_end(win)
+    win.preview_button.click()
+    assert win.calls["error"][-1][0] == "미리보기 오류"
+
+
+def test_real_preview_page_written(tmp_path, monkeypatch):
+    import preview
+    opened = []
+    monkeypatch.setattr(preview, "PREVIEW_DIR", str(tmp_path / "pv"))
+    monkeypatch.setattr(preview.webbrowser, "open", opened.append)
+    gif = make_gif(tmp_path / "r.gif")
+    out = tmp_path / "r.lottie"
+    gui_converter.convert_gif_to_lottie(str(gif), str(out))
+    MainWindow._open_preview(str(out), str(gif))
+    assert opened and os.listdir(tmp_path / "pv")
+
+
+# --- 설정 기억 ------------------------------------------------------------------------
+
+def test_options_are_remembered(qapp, tmp_path):
+    settings_path = tmp_path / "remember.ini"
+    w = MainWindow(settings=make_settings(settings_path))
+    w.width_spin.setValue(120)
+    w.colors_spin.setValue(32)
+    w.fps_spin.setValue(15)
+    w.format_combo.setCurrentIndex(1)
+    w.container_combo.setCurrentIndex(1)
+    w.delta_check.setChecked(False)
+    w.close()
+    w2 = MainWindow(settings=make_settings(settings_path))
+    assert w2.options() == dict(width=120, colors=32, fps=15, embed_format="webp",
+                                container="lottie", delta=False)
+    w2.close()
+
+
+def test_corrupt_settings_fall_back_to_defaults(qapp, tmp_path):
+    path = tmp_path / "bad.ini"
+    path.write_text("[options]\nwidth=abc\ncontainer=zip\n")
+    w = MainWindow(settings=make_settings(path))
+    assert w.options()["width"] is None and w.options()["container"] == "json"
+    w.close()
+
+
+def test_input_dialog_starts_in_last_folder(win, tmp_path):
+    sub = tmp_path / "last"
+    sub.mkdir()
+    gif = make_gif(sub / "x.gif")
+    win.answers["input"] = [str(gif)]  # 여러 개 선택 대화상자 형태
+    win.drop_zone.clicked.emit()
+    assert win.inputs == [str(gif)] and win._last_dir("input") == str(sub)
+
+
+# --- 예상 크기 ------------------------------------------------------------------------
+
+def test_estimate_matches_actual_size(win, tmp_path):
+    gif = make_gif(tmp_path / "es.gif", n=6)
+    win.set_input(str(gif))
+    wait_until(lambda: win.estimate_label.text() not in ("계산 중…", "-"))
+    assert "약" not in win.estimate_label.text()  # 작은 GIF는 전부 인코딩 = 정확한 값
+    run_to_end(win)
+    size = os.path.getsize(tmp_path / "es.json")
+    assert human_size(size) in win.estimate_label.text()
+
+
+def test_estimate_updates_when_options_change(win, tmp_path):
+    win.set_input(str(make_gif(tmp_path / "eo.gif", n=6)))
+    wait_until(lambda: win.estimate_label.text() not in ("계산 중…", "-"))
+    before = win.estimate_label.text()
+    win.container_combo.setCurrentIndex(1)  # dotLottie는 base64가 없어 더 작다
+    assert win.estimate_label.text() == "계산 중…"
+    wait_until(lambda: win.estimate_label.text() not in ("계산 중…", before))
+    assert win.estimate_label.text() != before
+
+
+def test_estimate_for_broken_gif(win, tmp_path):
+    bad = tmp_path / "eb.gif"
+    bad.write_bytes(b"garbage")
+    win.set_input(str(bad))
+    wait_until(lambda: win.estimate_label.text() == "계산할 수 없음")
+
+
+def test_stale_estimate_ignored(win, tmp_path):
+    win.set_input(str(make_gif(tmp_path / "st.gif")))
+    old = win.estimate_request
+    win.estimate_request += 1  # 새 요청이 들어온 상황
+    win._on_estimate_done(old, (1, 1, True))
+    assert win.estimate_label.text() != "1 B (원본 대비 0.0% 증가)"
