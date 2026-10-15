@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macOS: 변환 + CLI + GUI(PySide6, offscreen) 전체
+          - os: macos-latest
+            python: "3.13"
+            gui: true
+          # Linux: 변환 + CLI (GUI 테스트는 PySide6가 없으면 자동으로 건너뜀)
+          - os: ubuntu-latest
+            python: "3.13"
+            gui: false
+          - os: ubuntu-latest
+            python: "3.12"
+            gui: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          if [ "${{ matrix.gui }}" = "true" ]; then
+            pip install -r requirements.txt pytest lottie
+          else
+            pip install pillow pytest lottie
+          fi
+      - name: Test
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest -q

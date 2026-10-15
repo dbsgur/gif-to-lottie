@@ -1,0 +1,76 @@
+name: Release
+
+# v로 시작하는 태그를 push하면 macOS 앱을 빌드해 GitHub Releases에 올린다.
+#   git tag v0.6.0 && git push origin v0.6.0
+# Actions 탭에서 수동 실행하면 Releases 대신 빌드 결과(artifact)만 올린다.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: build (${{ matrix.arch }})
+    runs-on: macos-latest  # Apple Silicon 러너
+    strategy:
+      matrix:
+        include:
+          - arch: arm64  # Apple Silicon 전용 (작음)
+            thin: "--thin=arm64"
+          - arch: universal  # Intel + Apple Silicon
+            thin: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+      - name: Test
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest -q
+      - name: Build .app
+        run: python setup.py py2app ${{ matrix.thin }}
+      - name: Smoke test (번들 안의 파이썬으로 변환 실행)
+        run: |
+          RES="dist/GIF to Lottie.app/Contents/Resources"
+          PYTHONHOME="$RES" "dist/GIF to Lottie.app/Contents/MacOS/python" -I -c "
+          import sys
+          sys.path[:0] = ['$RES', '$RES/lib/python313.zip', '$RES/lib/python3.13', '$RES/lib/python3.13/lib-dynload']
+          import gif2lottie, preview, os
+          r = gif2lottie.convert_gif_to_lottie('test.gif', 'smoke.lottie')
+          print(r.summary())
+          assert os.path.exists(preview.PLAYER_PATH), preview.PLAYER_PATH
+          "
+      - name: Zip
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          [ "$GITHUB_REF_TYPE" = "tag" ] || VERSION="dev-${GITHUB_SHA::7}"
+          echo "ZIP=GIF-to-Lottie-${VERSION}-macos-${{ matrix.arch }}.zip" >> "$GITHUB_ENV"
+          ditto -c -k --keepParent "dist/GIF to Lottie.app" "GIF-to-Lottie-${VERSION}-macos-${{ matrix.arch }}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIP }}
+          path: ${{ env.ZIP }}
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build-macos
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.zip \
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
