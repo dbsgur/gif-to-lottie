@@ -884,3 +884,79 @@ def test_preview_player_found_in_app_bundle_resources(tmp_path, monkeypatch):
     monkeypatch.setenv("RESOURCEPATH", str(resources))
     assert preview._find_player() == str(resources / "assets" / "vendor" / "lottie_light.min.js")
 
+
+# --- 3차 리뷰 회귀 테스트 ----------------------------------------------------------------
+
+def _gif_with_short_frame(path, short_index):
+    """프레임 short_index의 픽셀 데이터가 선언된 크기보다 짧은(LZW가 중간에 끝나는) GIF."""
+    import struct
+    parts = [b"GIF89a", struct.pack("<HHBBB", 10, 10, 0, 0, 0)]
+    for i, rgb in enumerate([(255, 0, 0), (0, 0, 255), (0, 255, 0)]):
+        encoded_h = 1 if i == short_index else 10  # 1줄만 인코딩하고 10줄이라고 선언
+        table, lzw = _lzw_block(solid((10, encoded_h), rgb))
+        parts.append(struct.pack("<BBBBHBB", 0x21, 0xF9, 4, 1 << 2, 10, 0, 0))
+        bits = (len(table) // 3).bit_length() - 1
+        parts += [struct.pack("<BHHHHB", 0x2C, 0, 0, 10, 10, 0x80 | (bits - 1)), table, lzw]
+    parts.append(b"\x3b")
+    path.write_bytes(b"".join(parts))
+    return path
+
+
+def test_frame_with_short_pixel_data_stops_there(tmp_path):
+    gif = _gif_with_short_frame(tmp_path / "short.gif", 1)
+    res = convert_gif_to_lottie(str(gif), str(tmp_path / "short.json"))
+    assert res.truncated and res.source_frames == 1
+    assert frame_at(load(tmp_path / "short.json"), 0).getpixel((5, 5)) == (255, 0, 0, 255)
+
+
+def test_first_frame_undecodable_is_an_error(tmp_path):
+    gif = _gif_with_short_frame(tmp_path / "short0.gif", 0)
+    with pytest.raises(ConversionError, match="첫 프레임"):
+        convert_gif_to_lottie(str(gif), str(tmp_path / "short0.json"))
+    assert sorted(os.listdir(tmp_path)) == ["short0.gif"]
+
+
+def test_padding_before_trailer_is_not_damage(tmp_path):
+    gif = make_gif(tmp_path / "pad.gif")
+    raw = gif.read_bytes()
+    gif.write_bytes(raw[:-1] + b"\x00\x00\x3b")
+    res = convert_gif_to_lottie(str(gif), str(tmp_path / "pad.json"))
+    assert not res.truncated and res.source_frames == 4
+
+
+def test_estimate_accounts_for_repeated_images(tmp_path):
+    from gif2lottie import estimate_output_size
+    a = Image.new("RGB", (120, 120), (255, 0, 0))
+    b = Image.new("RGB", (120, 120), (0, 0, 255))
+    for i in range(0, 120, 7):
+        b.paste((i, 255 - i, 0), (i, 0, i + 5, 120))  # 압축이 덜 되는 무늬
+    gif = tmp_path / "blink.gif"
+    a.save(gif, save_all=True, append_images=[b, a] * 100, duration=40, loop=0)
+    for kwargs in (dict(), dict(delta=False), dict(container="lottie")):
+        est = estimate_output_size(str(gif), max_pixels=120 * 120 * 20, **kwargs)
+        out = tmp_path / ("o." + kwargs.get("container", "json"))
+        res = convert_gif_to_lottie(str(gif), str(out),
+                                    **{k: v for k, v in kwargs.items() if k != "container"})
+        assert not est.exact and 0.5 < est.size / res.output_size < 2, (kwargs, est.size, res.output_size)
+
+
+def test_cli_batch_case_insensitive_collision(tmp_path, capsys):
+    (tmp_path / "d1").mkdir()
+    (tmp_path / "d2").mkdir()
+    a, b = make_gif(tmp_path / "d1" / "Cat.gif"), make_gif(tmp_path / "d2" / "cat.gif")
+    out = tmp_path / "out"
+    out.mkdir()
+    assert convert.main([str(a), str(b), "-o", str(out)]) == 1
+    assert "겹칩니다" in capsys.readouterr().err and not os.listdir(out)
+
+
+def test_preview_with_placeholder_like_file_name(tmp_path):
+    import preview
+    gif = make_gif(tmp_path / "__W____TITLE__.gif")
+    out = tmp_path / "x__PLAYER____DATA__.json"
+    convert_gif_to_lottie(str(gif), str(out))
+    page = preview.build_preview_html(str(out), str(gif))
+    assert page.count("lottie.loadAnimation") == 1
+    title = page[page.index("<title>"):page.index("</title>")]
+    assert "x__PLAYER____DATA__.json" in title and len(title) < 200
+    assert "__W____TITLE__.gif" in page

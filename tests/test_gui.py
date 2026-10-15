@@ -555,3 +555,14 @@ def test_stale_estimate_ignored(win, tmp_path):
     win.estimate_request += 1  # 새 요청이 들어온 상황
     win._on_estimate_done(old, (1, 1, True))
     assert win.estimate_label.text() != "1 B (원본 대비 0.0% 증가)"
+
+
+def test_estimate_finishing_during_debounce_is_ignored(win, tmp_path, monkeypatch):
+    # 옵션을 바꾼 직후(디바운스 대기 중) 이전 옵션의 추정이 끝나도 표시하지 않는다
+    win.set_input(str(make_gif(tmp_path / "db.gif")))
+    wait_until(lambda: win.estimate_label.text() not in ("계산 중…", "-"))
+    old_request = win.estimate_request
+    win.width_spin.setValue(20)  # 디바운스 시작
+    win._on_estimate_done(old_request, (1000, 1000, True))  # 이전 요청의 늦은 결과
+    assert win.estimate_label.text() == "계산 중…"
+    wait_until(lambda: win.estimate_label.text() != "계산 중…")
