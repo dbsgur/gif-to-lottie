@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest>=8
+lottie>=0.7.2  # 테스트에서 결과를 다른 Lottie 구현으로 읽어 보는 용도
+py2app>=0.28  # macOS .app 빌드

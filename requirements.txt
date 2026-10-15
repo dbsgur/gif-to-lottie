@@ -1,3 +1,2 @@
-lottie>=0.7.2
 pillow>=10.1
 PySide6-Essentials>=6.5  # GUI (CLI만 쓸 거면 없어도 됨)
