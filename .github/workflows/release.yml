@@ -23,8 +23,8 @@ jobs:
           - arch: universal  # Intel + Apple Silicon
             thin: ""
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
       - name: Install
@@ -54,7 +54,7 @@ jobs:
           [ "$GITHUB_REF_TYPE" = "tag" ] || VERSION="dev-${GITHUB_SHA::7}"
           echo "ZIP=GIF-to-Lottie-${VERSION}-macos-${{ matrix.arch }}.zip" >> "$GITHUB_ENV"
           ditto -c -k --keepParent "dist/GIF to Lottie.app" "GIF-to-Lottie-${VERSION}-macos-${{ matrix.arch }}.zip"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.ZIP }}
           path: ${{ env.ZIP }}
@@ -64,7 +64,7 @@ jobs:
     needs: build-macos
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
