@@ -960,3 +960,47 @@ def test_preview_with_placeholder_like_file_name(tmp_path):
     title = page[page.index("<title>"):page.index("</title>")]
     assert "x__PLAYER____DATA__.json" in title and len(title) < 200
     assert "__W____TITLE__.gif" in page
+
+
+@pytest.mark.parametrize("kwargs", [dict(), dict(width=25), dict(colors=8, fps=5)])
+def test_parallel_encoding_matches_sequential(tmp_path, monkeypatch, kwargs):
+    # 프레임을 여러 작업 스레드에서 인코딩해도 에셋 순서·id까지 순차 처리와 같아야 한다.
+    # 각 단계의 첫 호출(= 첫 프레임)을 늦춰 뒤 프레임이 먼저 끝나게 한다. 결과를 끝난 순서대로
+    # 받는 구현이면 매번 출력이 달라진다.
+    import threading
+    import time
+    import gif2lottie
+
+    def slow_first(fn):
+        lock, calls = threading.Lock(), []
+
+        def wrapper(*args, **kw):
+            with lock:
+                first = not calls
+                calls.append(1)
+            if first:
+                time.sleep(0.15)
+            return fn(*args, **kw)
+        return wrapper
+
+    originals = {name: getattr(gif2lottie, name)
+                 for name in ("_encode", "_normalize_transparent", "_binarize_alpha")}
+    gif = make_gif(tmp_path / "par.gif", n=30, size=(60, 40))
+    outputs = []
+    for workers in (1, 4):
+        monkeypatch.setattr(gif2lottie, "_encode_workers", lambda pixels, n=workers: n)
+        for name, fn in originals.items():
+            monkeypatch.setattr(gif2lottie, name, slow_first(fn))
+        out = tmp_path / f"w{workers}.json"
+        convert_gif_to_lottie(str(gif), str(out), **kwargs)
+        outputs.append(out.read_bytes())
+    assert outputs[0] == outputs[1]
+
+
+def test_encode_workers_limited_by_frame_size(monkeypatch):
+    import gif2lottie
+    monkeypatch.setattr(gif2lottie.os, "cpu_count", lambda: 64)
+    assert gif2lottie._encode_workers(100 * 100) == gif2lottie.MAX_WORKERS
+    assert gif2lottie._encode_workers(4096 * 4096) == 1  # 거대한 화면은 동시에 하나만
+    monkeypatch.setattr(gif2lottie.os, "cpu_count", lambda: None)
+    assert gif2lottie._encode_workers(100 * 100) == 1
