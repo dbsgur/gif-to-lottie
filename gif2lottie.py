@@ -473,8 +473,10 @@ def _encode_job(image: Image.Image, quant: Optional[int], fmt: str):
 def _encode_workers(pixels: int) -> int:
     """프레임 처리에 쓸 작업 스레드 수.
 
-    처리 중인 프레임마다 화면 크기에 비례하는 메모리(픽셀당 수십 바이트)를 쓰므로,
-    동시에 처리하는 픽셀 수가 PARALLEL_PIXELS를 넘지 않게 한다(큰 화면일수록 적게).
+    실행 중인 작업마다 화면 크기에 비례하는 메모리(픽셀당 수십 바이트)를 쓰므로,
+    동시에 실행하는 작업의 픽셀 수가 PARALLEL_PIXELS를 넘지 않게 한다(큰 화면일수록 적게).
+    그 밖에 결과를 기다리는 프레임(작업 스레드 수의 약 1.5배)도 메모리에 머문다.
+    실측(2000x2000): 작업 스레드 6개, 최대 메모리 약 0.6~0.8GB(순차 처리는 약 0.25GB).
     """
     by_memory = PARALLEL_PIXELS // max(1, pixels)
     return max(1, min(MAX_WORKERS, os.cpu_count() or 1, by_memory))
@@ -839,10 +841,11 @@ def _build_frames(data, src_w, src_h, table, frames, truncated, width, colors, f
         return _binarize_alpha(frame) if lossy else _normalize_transparent(frame)
 
     def prepared():  # 합성한 프레임을 미리 몇 개씩 작업 스레드에 넘기고, 순서대로 결과를 낸다
+        # 미리 넘기는 수는 작업 스레드의 절반: 더 늘려도 빨라지지 않고 메모리만 쓴다(실측).
         ahead = deque()
         for i, frame in _composite(data, gif, max(wanted) + 1, wanted, check_cancel):
             ahead.append((i, pool.submit(prepare, frame)))
-            if len(ahead) > workers:
+            if len(ahead) > max(1, workers // 2):
                 i, future = ahead.popleft()
                 yield i, future.result()
         while ahead:
