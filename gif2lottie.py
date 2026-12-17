@@ -30,6 +30,8 @@ import os
 import struct
 import tempfile
 import zipfile
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -46,6 +48,9 @@ CONTAINERS = ("json", "lottie")  # Lottie JSON / dotLottie
 MAX_CHAIN = 40
 # 바뀐 픽셀이 화면의 이 비율을 넘으면 델타 대신 키프레임으로 저장한다.
 KEYFRAME_AREA = 0.7
+# 프레임 인코딩 병렬 처리: 작업 스레드 수 상한과, 동시에 처리할 화면 픽셀 수 상한(메모리 제한용)
+MAX_WORKERS = 8
+PARALLEL_PIXELS = 24_000_000
 
 # 결과 파일 권한 계산용. os.umask는 프로세스 전역이라 작업 스레드가 아닌 import 시점에 한 번만 읽는다.
 _UMASK = os.umask(0)
@@ -425,9 +430,12 @@ def _to_palette(frame: Image.Image, max_colors: int, lossless: bool) -> Optional
 
 
 def _normalize_transparent(frame: Image.Image) -> Image.Image:
-    """완전 투명 픽셀을 (0,0,0,0)으로 통일한다(투명 픽셀의 RGB는 화면에 영향이 없다)."""
-    bg = Image.new("RGBA", frame.size, (0, 0, 0, 0))
-    return Image.composite(frame, bg, frame.getchannel("A").point(lambda a: 255 if a else 0))
+    """완전 투명 픽셀을 (0,0,0,0)으로 통일한다(투명 픽셀의 RGB는 화면에 영향이 없다).
+
+    알파가 0/255뿐인 이미지 전용(GIF 합성 결과와 무손실 팔레트 검사 대상이 그렇다).
+    미리 곱한 알파(RGBa)로 갔다 오면 알파 0은 RGB가 0이 되고 알파 255는 그대로 남는다.
+    """
+    return frame.convert("RGBa").convert("RGBA")
 
 
 def _binarize_alpha(frame: Image.Image) -> Image.Image:
@@ -454,6 +462,22 @@ def _encode(image: Image.Image, fmt: str) -> bytes:
             image = image.convert("RGBA")
         image.save(buf, format="WEBP", lossless=True, method=6)
     return buf.getvalue()
+
+
+def _encode_job(image: Image.Image, quant: Optional[int], fmt: str):
+    """작업 스레드에서 실행: (인코딩된 바이트, 중복 판정용 해시)."""
+    encoded = _encode(_encodable(image, quant), fmt)
+    return encoded, hashlib.sha1(encoded).hexdigest()
+
+
+def _encode_workers(pixels: int) -> int:
+    """프레임 처리에 쓸 작업 스레드 수.
+
+    처리 중인 프레임마다 화면 크기에 비례하는 메모리(픽셀당 수십 바이트)를 쓰므로,
+    동시에 처리하는 픽셀 수가 PARALLEL_PIXELS를 넘지 않게 한다(큰 화면일수록 적게).
+    """
+    by_memory = PARALLEL_PIXELS // max(1, pixels)
+    return max(1, min(MAX_WORKERS, os.cpu_count() or 1, by_memory))
 
 
 def _delta_patch(current: Image.Image, previous: Image.Image, keyframe_area: int):
@@ -773,38 +797,25 @@ def _build_frames(data, src_w, src_h, table, frames, truncated, width, colors, f
     images = {}  # 에셋 id → 바이트
     asset_ids = {}  # 바이트 해시 → 에셋 id (동일한 이미지는 한 번만 임베드)
     assets = []
-    placed = []  # (에셋 id, x, y, 시작 슬롯) — 키프레임이 나올 때까지 계속 보인다
+    placed = []  # 레이어 [에셋 id, x, y, 시작 슬롯, 이름, 이미지 가로, 세로] — 키프레임이 나올 때까지 보인다
     layers_by_time = []  # (에셋 id, x, y, ip, op, 이름)
     previous = None
     chain = 0
     keyframes = keyframe_bytes = delta_bytes = 0
     total = len(segments_done)
     report(Progress(2, f"프레임 인코딩 중... (0/{total})", 0, total))
-    for done, (i, frame) in enumerate(_composite(data, gif, max(wanted) + 1, wanted, check_cancel),
-                                      start=1):
-        start, _ = wanted[i]
-        if frame.size != size:
-            frame = frame.resize(size, Image.LANCZOS)
-        current = _binarize_alpha(frame) if lossy else _normalize_transparent(frame)
 
-        patch = None
-        if delta and previous is not None and chain < MAX_CHAIN:
-            patch = _delta_patch(current, previous, KEYFRAME_AREA * full_area)
-        if patch is not None and patch[0] is None:
-            pass  # 직전 화면과 같음: 이미 그려진 레이어가 계속 보인다
-        else:
-            if patch is None:  # 키프레임: 지금까지 쌓인 레이어를 모두 끝내고 전체 화면을 그린다
-                for ref, x, y, ip, name in placed:
-                    layers_by_time.append((ref, x, y, ip, start, name))
-                placed = []
-                chain = 0
-                image, x, y, kind = current, 0, 0, "key"
-            else:
-                image, x, y = patch
-                chain += 1
-                kind = "delta"
-            encoded = _encode(_encodable(image, quant), embed_format)
-            digest = hashlib.sha1(encoded).hexdigest()
+    # 합성과 델타 판정은 앞 프레임에 의존하므로 이 스레드에서 차례로 하고, 프레임마다 독립적인
+    # 양자화·인코딩(대부분의 시간)은 작업 스레드에 나눈다. Pillow는 이 연산 중 GIL을 놓는다.
+    # 결과는 프레임 순서대로 받아 처리하므로 에셋 id와 출력은 순차 처리와 같다.
+    pending = deque()  # (Future 또는 None(바뀐 것 없음), 레이어, 종류) — 프레임 순서
+    done = 0
+
+    def finish_oldest():
+        nonlocal done, keyframes, keyframe_bytes, delta_bytes
+        future, layer, kind = pending.popleft()
+        if future is not None:
+            encoded, digest = future.result()
             # 추정용 바이트 합계: 이미 있는 이미지(중복)는 다시 저장되지 않으므로 0으로 센다.
             new_bytes = 0 if digest in asset_ids else len(encoded)
             if kind == "key":
@@ -816,14 +827,71 @@ def _build_frames(data, src_w, src_h, table, frames, truncated, width, colors, f
                 asset_id = f"img_{len(asset_ids)}"
                 asset_ids[digest] = asset_id
                 images[asset_id] = encoded
-                assets.append({"id": asset_id, "w": image.width, "h": image.height})
-            placed.append((asset_ids[digest], x, y, start, f"frame {i} {kind}"))
-        previous = current
+                assets.append({"id": asset_id, "w": layer[5], "h": layer[6]})
+            layer[0] = asset_ids[digest]
+        done += 1
         if done % max(1, total // 20) == 0 or done == total:
             report(Progress(2, f"프레임 인코딩 중... ({done}/{total})", done, total))
+
+    def prepare(frame):  # 작업 스레드: 리사이즈와 알파 정리(프레임마다 독립적)
+        if frame.size != size:
+            frame = frame.resize(size, Image.LANCZOS)
+        return _binarize_alpha(frame) if lossy else _normalize_transparent(frame)
+
+    def prepared():  # 합성한 프레임을 미리 몇 개씩 작업 스레드에 넘기고, 순서대로 결과를 낸다
+        ahead = deque()
+        for i, frame in _composite(data, gif, max(wanted) + 1, wanted, check_cancel):
+            ahead.append((i, pool.submit(prepare, frame)))
+            if len(ahead) > workers:
+                i, future = ahead.popleft()
+                yield i, future.result()
+        while ahead:
+            check_cancel()
+            i, future = ahead.popleft()
+            yield i, future.result()
+
+    workers = _encode_workers(max(full_area, src_w * src_h))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        try:
+            for i, current in prepared():
+                start, _ = wanted[i]
+                patch = None
+                if delta and previous is not None and chain < MAX_CHAIN:
+                    patch = _delta_patch(current, previous, KEYFRAME_AREA * full_area)
+                if patch is not None and patch[0] is None:
+                    # 직전 화면과 같음: 이미 그려진 레이어가 계속 보인다
+                    pending.append((None, None, None))
+                else:
+                    if patch is None:  # 키프레임: 지금까지 쌓인 레이어를 모두 끝내고 전체 화면을 그린다
+                        for layer in placed:
+                            layers_by_time.append((layer, start))
+                        placed = []
+                        chain = 0
+                        image, x, y, kind = current, 0, 0, "key"
+                    else:
+                        image, x, y = patch
+                        chain += 1
+                        kind = "delta"
+                    # 에셋 id는 인코딩이 끝난 뒤 finish_oldest에서 채운다. 뒤 두 값은 에셋 크기.
+                    layer = [None, x, y, start, f"frame {i} {kind}", image.width, image.height]
+                    placed.append(layer)
+                    future = pool.submit(_encode_job, image, quant, embed_format)
+                    pending.append((future, layer, kind))
+                previous = current
+                # 메모리 사용을 제한하기 위해, 처리 중인 프레임이 너무 많으면 앞의 것부터 기다린다.
+                while len(pending) > workers:
+                    finish_oldest()
+            while pending:
+                check_cancel()
+                finish_oldest()
+        except BaseException:
+            # 취소·오류: 아직 시작하지 않은 작업은 버리고, 실행 중인 작업만 끝나길 기다린다.
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
     end = segments_done[-1][2]
-    for ref, x, y, ip, name in placed:
-        layers_by_time.append((ref, x, y, ip, end, name))
+    for layer in placed:
+        layers_by_time.append((layer, end))
+    layers_by_time = [(ref, x, y, ip, op, name) for (ref, x, y, ip, name, _, _), op in layers_by_time]
 
     # Lottie는 목록의 앞 레이어가 위에 그려진다. 나중에 시작한 레이어(델타)가 위에 오도록 역순으로 둔다.
     layers_by_time.sort(key=lambda l: l[3])
